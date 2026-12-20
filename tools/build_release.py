@@ -312,7 +312,7 @@ def apply_asset_labels(slug, token, release, log=print):
         name = a.get("name") or ""
         if name.endswith(".run"):
             label = ""
-        elif name == "install.txt":
+        elif name.endswith("install.txt"):
             label = "安装说明.txt"
         else:
             label = "（更新用勿下）" + name
@@ -364,7 +364,7 @@ def main():
     ap.add_argument("--changelog-file", default="")
     ap.add_argument("--release-body", default="")
     ap.add_argument("--release-body-file", default="")
-    ap.add_argument("--install-txt", default="", help="安装说明 txt 路径(Release 中实际文件名 install.txt，页面显示 安装说明.txt)")
+    ap.add_argument("--install-txt", default="", help="安装说明 txt 路径(Release 中实际文件名 0-install.txt，页面显示 安装说明.txt)")
     ap.add_argument("--min-version", default="")
     ap.add_argument("--installer", action="append", default=[], help="单文件安装包路径(可多次指定，按原文件名上传)")
     ap.add_argument("--extra-file", action="append", default=[], help="额外上传文件，可多次指定")
@@ -487,7 +487,7 @@ def main():
         it = Path(args.install_txt)
         if not it.exists():
             raise RuntimeError(f"安装说明文件不存在: {it}")
-        dst = out / "install.txt"
+        dst = out / "0-install.txt"
         import shutil
         if it.resolve() != dst.resolve():
             shutil.copy2(it, dst)
