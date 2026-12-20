@@ -366,8 +366,18 @@ def _fetch_url(url, max_bytes=MAX_MANIFEST_BYTES, timeout=20):
 
 
 def fetch_manifest():
-    raw = _fetch_url(MANIFEST_URL, MAX_MANIFEST_BYTES, timeout=20)
-    sig_raw = _fetch_url(SIGNATURE_URL, 256, timeout=20)
+    last_err = None
+    for attempt in range(2):
+        try:
+            raw = _fetch_url(MANIFEST_URL, MAX_MANIFEST_BYTES, timeout=25)
+            sig_raw = _fetch_url(SIGNATURE_URL, 256, timeout=25)
+            break
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(1)
+    else:
+        raise last_err
     try:
         sig = bytes.fromhex(sig_raw.decode("ascii").strip())
     except Exception:
@@ -792,11 +802,13 @@ def _auto_loop():
         return
     time.sleep(settings.get("first_delay_seconds", 120))
     while True:
+        failed = False
         try:
             st = _read_status_raw()
             if not _status_active(st):
                 info = check_update()
                 if not info.get("success"):
+                    failed = True
                     msg = info.get("message") or "检查更新失败"
                     if msg != _last_auto_error:
                         _last_auto_error = msg
@@ -807,14 +819,20 @@ def _auto_loop():
                         _log(f"自动检查发现新版本 {info.get('current_version')} -> {info.get('latest_version')}，开始静默升级")
                         ok, msg = start_update(mode="auto")
                         if not ok:
+                            failed = True
                             _log(f"自动升级未启动: {msg}")
                     elif info.get("has_update") and info.get("blocked"):
                         _log(f"自动检查发现新版本但需要手动处理: {info.get('message')}")
         except Exception as e:
+            failed = True
             _log(f"自动升级循环异常: {e}")
         settings = _load_settings()
-        hours = settings.get("interval_hours", 6)
-        time.sleep(max(3600, int(hours) * 3600))
+        hours = max(1, int(settings.get("interval_hours", 6)))
+        wait_seconds = max(3600, hours * 3600)
+        if failed:
+            # 网络/服务临时异常时 30 分钟后重试, 避免一失败就等 6 小时
+            wait_seconds = min(wait_seconds, 1800)
+        time.sleep(wait_seconds)
 
 
 def start_auto_loop():

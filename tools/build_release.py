@@ -312,6 +312,8 @@ def main():
     ap.add_argument("--min-version", default="")
     ap.add_argument("--installer", default="", help="单文件安装包路径(作为 Release 资源上传)")
     ap.add_argument("--extra-file", action="append", default=[], help="额外上传文件，可多次指定")
+    ap.add_argument("--reuse-manifest", default="", help="复用旧 manifest 中的 assets 信息(配合 --skip-assets)")
+    ap.add_argument("--skip-assets", action="store_true", help="不重新构建 assets 大文件包")
     ap.add_argument("--publish", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -321,6 +323,9 @@ def main():
     changelog = args.changelog
     if args.changelog_file:
         changelog = Path(args.changelog_file).read_text(encoding="utf-8")
+    prev_manifest = {}
+    if args.reuse_manifest:
+        prev_manifest = json.loads(Path(args.reuse_manifest).read_text(encoding="utf-8"))
     versions = {}
     for pid, src in (("iptv", iptv_src), ("net", net_src)):
         vf = src / PROJECTS[pid]["version_rel"]
@@ -370,18 +375,28 @@ def main():
                 "size": fp.stat().st_size,
             }
             files.append(fp)
-        asset_name = f"{pid}-assets-{args.version}.tar.gz"
-        asset_fp = out / asset_name
-        print(f"构建 {asset_name} ...")
-        built = build_assets_tar(src, cfg, args.version, asset_fp)
-        if built:
-            p["assets"] = {
-                "version": args.version,
-                "url": f"{base_url}/{asset_name}",
-                "sha256": sha256_file(asset_fp),
-                "size": asset_fp.stat().st_size,
-            }
-            files.append(asset_fp)
+        if args.skip_assets:
+            old_assets = ((prev_manifest.get("projects") or {}).get(pid) or {}).get("assets")
+            if isinstance(old_assets, dict) and old_assets.get("url"):
+                p["assets"] = old_assets
+                print(f"复用旧 assets 信息: {pid}")
+        else:
+            asset_name = f"{pid}-assets-{args.version}.tar.gz"
+            asset_fp = out / asset_name
+            print(f"构建 {asset_name} ...")
+            built = build_assets_tar(src, cfg, args.version, asset_fp)
+            if built:
+                p["assets"] = {
+                    "version": args.version,
+                    "url": f"{base_url}/{asset_name}",
+                    "sha256": sha256_file(asset_fp),
+                    "size": asset_fp.stat().st_size,
+                }
+                files.append(asset_fp)
+            elif prev_manifest:
+                old_assets = ((prev_manifest.get("projects") or {}).get(pid) or {}).get("assets")
+                if isinstance(old_assets, dict) and old_assets.get("url"):
+                    p["assets"] = old_assets
         manifest["projects"][pid] = p
 
     manifest_path = out / "latest.json"

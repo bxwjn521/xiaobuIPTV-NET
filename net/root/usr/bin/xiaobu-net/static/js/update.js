@@ -84,6 +84,10 @@ function _updRenderCheck(data){
     var auto = st.auto_upgrade ? ('已开启（每 ' + (st.interval_hours||6) + ' 小时静默检查升级）') : '已关闭';
     h += '<div class="upd-row"><span class="upd-label">后台自动升级</span><span class="upd-val">'+_e(auto)+'</span></div>';
   }
+  if(st && (st.state === 'success' || st.state === 'failed') && st.finished_at){
+    var lastTxt = st.state === 'success' ? ('成功 ' + (st.from_version||'') + ' → ' + (st.to_version||'')) : ('失败：' + (st.error || st.message || ''));
+    h += '<div class="upd-row"><span class="upd-label">上次'+(st.mode==='auto'?'自动':'')+'升级</span><span class="upd-val" style="color:'+(st.state==='success'?'#389e0d':'#cf1322')+'">'+_e(lastTxt)+'（'+_e(_updFmtTime(st.finished_at))+'）</span></div>';
+  }
   if(data.has_update){
     h += '<div class="upd-row"><span class="upd-label">更新包大小</span><span class="upd-val">'+_e(_updFmtSize(data.size))+(data.assets_size ? ' + 资源包 '+_e(_updFmtSize(data.assets_size)) : '')+'</span></div>';
     if(data.published_at) h += '<div class="upd-row"><span class="upd-label">发布时间</span><span class="upd-val">'+_e(data.published_at)+'</span></div>';

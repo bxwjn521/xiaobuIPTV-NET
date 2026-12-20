@@ -357,10 +357,14 @@ def main():
         except Exception:
             pass
         try:
+            if entries:
+                _fail_msg = "升级失败，已自动回滚旧版本" if rollback_ok else "升级失败，回滚未完全成功，请检查日志"
+            else:
+                _fail_msg = "升级失败"
             patch_status(
                 job,
                 state="failed",
-                message="升级失败，已自动回滚旧版本" if rollback_ok else "升级失败，回滚未完全成功，请检查日志",
+                message=_fail_msg,
                 error=err,
                 rollback=bool(rollback_ok),
                 finished_at=now(),
