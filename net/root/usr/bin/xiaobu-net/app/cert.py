@@ -459,7 +459,7 @@ def _issue_cert_inner(cert, force=False):
     # 网络抖动/代理切换导致 curl 超时时, 自动重试一次
     if not ok:
         low = (out or "").lower()
-        if any(k in low for k in ("error code: 28", "timed out", "timeout", "cannot init api", "error getting authz", "执行超时")):
+        if any(k in low for k in ("error code: 28", "timed out", "timeout", "cannot init api", "error getting authz", "执行超时", "no such authorization", "status\": 404")):
             _log("[3/5] 签发网络超时, 等待 5 秒后自动重试一次")
             time.sleep(5)
             ok, out = _run_acme(args, timeout=300, env_extra=env)
