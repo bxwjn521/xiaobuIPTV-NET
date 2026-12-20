@@ -310,6 +310,8 @@ def main():
     ap.add_argument("--repo", default=REPO_SLUG_DEFAULT)
     ap.add_argument("--changelog", default="")
     ap.add_argument("--changelog-file", default="")
+    ap.add_argument("--release-body", default="")
+    ap.add_argument("--release-body-file", default="")
     ap.add_argument("--min-version", default="")
     ap.add_argument("--installer", action="append", default=[], help="单文件安装包路径(可多次指定，按原文件名上传)")
     ap.add_argument("--extra-file", action="append", default=[], help="额外上传文件，可多次指定")
@@ -324,6 +326,9 @@ def main():
     changelog = args.changelog
     if args.changelog_file:
         changelog = Path(args.changelog_file).read_text(encoding="utf-8")
+    release_body = args.release_body
+    if args.release_body_file:
+        release_body = Path(args.release_body_file).read_text(encoding="utf-8")
     prev_manifest = {}
     if args.reuse_manifest:
         prev_manifest = json.loads(Path(args.reuse_manifest).read_text(encoding="utf-8"))
@@ -430,7 +435,7 @@ def main():
         print(f"  {f.name}  {f.stat().st_size} bytes  sha256={sha256_file(f)[:16]}...")
     if args.publish and not args.dry_run:
         token = read_token()
-        body = changelog
+        body = release_body if release_body != "" else changelog
         publish_release(args.repo, token, tag, f"小布 IPTV + NET {args.version}", body, files)
         print("Release 发布完成")
     else:
