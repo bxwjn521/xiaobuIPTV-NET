@@ -1,0 +1,67 @@
+#!/bin/sh
+# 小布的网络设置 - 卸载前脚本
+echo "[xiaobu-net] 卸载前清理..."
+
+# 停止服务
+if [ -f /etc/init.d/xiaobu-net ]; then
+	/etc/init.d/xiaobu-net stop >/dev/null 2>&1
+fi
+
+# 停掉独立 nginx(端口转发/下载)
+if [ -f /run/xiaobu-portfwd-nginx.pid ]; then
+	kill $(cat /run/xiaobu-portfwd-nginx.pid 2>/dev/null) 2>/dev/null
+	rm -f /run/xiaobu-portfwd-nginx.pid
+fi
+
+# 停反向代理 nginx(独立实例)
+if [ -f /run/xiaobu-rp-nginx.pid ]; then
+	kill $(cat /run/xiaobu-rp-nginx.pid 2>/dev/null) 2>/dev/null
+	rm -f /run/xiaobu-rp-nginx.pid
+fi
+# 兜底: 按命令行杀掉反代 nginx 残留
+for p in $(ps w 2>/dev/null | grep "xiaobu-rp.conf" | grep -v grep | awk '{print $1}'); do
+	kill -9 "$p" 2>/dev/null
+done
+
+# 删除反向代理配置(自动生成)
+rm -f /etc/nginx/xiaobu-rp.conf 2>/dev/null
+rm -rf /etc/nginx/xiaobu-net-rp 2>/dev/null
+
+# 删除 acme.sh(随包部署, 彻底卸载不留残留)
+rm -rf /root/.acme.sh 2>/dev/null
+
+# 删除已申请证书
+rm -rf /etc/ssl/xiaobu 2>/dev/null
+
+# 删除 dropbear 补丁备份、独立卸载脚本与临时脚本
+rm -f /etc/init.d/dropbear.bak_xiaobu 2>/dev/null
+rm -f /usr/bin/xiaobu-net-uninstall.sh 2>/dev/null
+rm -f /tmp/xiaobu-rp-restart.sh 2>/dev/null
+# 删除开机自启软链
+rm -f /etc/rc.d/S*xiaobu-net /etc/rc.d/K*xiaobu-net 2>/dev/null
+# nginx stream 模块为两个项目共用；仅在 IPTV 也卸载后才删除
+if [ ! -d /usr/bin/iptv-server ] && [ ! -f /etc/init.d/iptv-server ]; then
+	rm -f /usr/lib/nginx/modules/ngx_stream_module.so 2>/dev/null
+fi
+
+# 删除反代规则数据(UCI)
+while uci -q delete xiaobunet.@rprule[0] 2>/dev/null; do :; done
+uci commit xiaobunet 2>/dev/null
+
+# 卸载 SMB 挂载
+for mp in /mnt/share/*/; do
+	[ -d "$mp" ] && umount -l "$mp" 2>/dev/null
+done
+
+# 移除本项目防火墙规则(只删带本项目标签/旧前缀的规则, 绝不误删手动规则)
+# 新标签: xiaobunet-owned-* ; 旧前缀(迁移前孤儿): xiaobu-port-*
+uci show firewall 2>/dev/null | grep -E "name=(xiaobunet-owned-|xiaobu-port-)" | while read -r line; do
+	idx=$(echo "$line" | grep -oP 'firewall\.@rule\[\d+\]' | head -1)
+	[ -n "$idx" ] && uci delete "$idx" 2>/dev/null
+	echo "  [OK] 已删除防火墙规则: $line"
+done
+uci commit firewall 2>/dev/null
+/etc/init.d/firewall reload >/dev/null 2>&1
+
+echo "[xiaobu-net] 清理完成"
+exit 0

@@ -1,0 +1,564 @@
+<%#
+小布的网络设置 - LuCI 设置页
+顶部: 说明 + 访问链接 + 右上角卸载
+左右两个大容器: 基本设置 / 账户管理
+-%>
+<%
+local uci_c = require("luci.model.uci").cursor()
+local xb_en = uci_c:get("xiaobunet", "config", "enabled") ~= "0"
+local xb_port = uci_c:get("xiaobunet", "config", "port") or "1235"
+local xb_dl = uci_c:get("xiaobunet", "config", "download_port") or "8090"
+local xb_ipv6 = uci_c:get("xiaobunet", "config", "ipv6_listen") or "none"
+if xb_ipv6 == "all" or xb_ipv6 == "" then xb_ipv6 = "none" end
+
+-- IPv6 监听候选: 服务端直接读取多IPv6条目(排除 iStoreOS 条目),
+-- 不再由浏览器请求 当前访问域名:1235, 避免经域名访问时因端口不通导致列表加载失败
+local sys = require("luci.sys")
+local function _esc(s)
+    s = tostring(s or "")
+    s = s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+    s = s:gsub('"', "&quot;"):gsub("'", "&#39;")
+    return s
+end
+local ipv6_items = {}
+do
+    local out = sys.exec("python3 /usr/bin/xiaobu-net/app/ipv6_opts.py 2>/dev/null") or ""
+    for line in out:gmatch("[^\r\n]+") do
+        local g, k, label, ip = line:match("^([^|]*)|([^|]*)|(.*)|([^|]*)$")
+        if g == "item" and k and k ~= "" and k ~= "453c0321" and label and ip and ip ~= "" then
+            ipv6_items[#ipv6_items + 1] = {key = k, label = label, ipv6 = ip}
+        end
+    end
+end
+local xb_ipv6_matched = false
+for _, it in ipairs(ipv6_items) do
+    if xb_ipv6 == "item:" .. it.key then xb_ipv6_matched = true end
+end
+
+-- “打开管理网页”按钮目标地址: 服务端计算, 不依赖浏览器用当前域名拼端口
+local function _read_json(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local s = f:read("*a")
+    f:close()
+    local ok, t = pcall(function() return require("luci.jsonc").parse(s) end)
+    if ok and type(t) == "table" then return t end
+    return nil
+end
+local function _stun_open_prefix(wp)
+    local data = _read_json("/app/data/xiaobu-net/stun/config.json")
+    if not data or type(data.tunnels) ~= "table" then return "" end
+    local best_key, best_prefix = nil, ""
+    wp = tonumber(wp) or 0
+    for _, t in ipairs(data.tunnels) do
+        if type(t) == "table" and t.enabled ~= false and type(t.domain) == "string" and t.domain ~= "" then
+            if (tonumber(t.target_port) or 0) == wp then
+                local https = (t.https == true)
+                local ep = tonumber(t.entry_port) or 0
+                local def_ep = https and 443 or 80
+                if ep < 1 or ep > 65535 then ep = def_ep end
+                local key = (https and 0 or 1000000) + ((ep == 443 or ep == 80) and 0 or 100000) + ep
+                if not best_key or key < best_key then
+                    local dom = t.domain:gsub("/+$", "")
+                    if dom:find(":") and dom:sub(1, 1) ~= "[" then dom = "[" .. dom .. "]" end
+                    local scheme = https and "https" or "http"
+                    local prefix = scheme .. "://" .. dom
+                    if ep ~= def_ep then prefix = prefix .. ":" .. tostring(ep) end
+                    best_key, best_prefix = key, prefix
+                end
+            end
+        end
+    end
+    return best_prefix
+end
+local function _open_ipv6_from_listen(val)
+    local v = tostring(val or "")
+    if v == "" or not v:match("^[%w_:%.%-]+$") then return "" end
+    local out = sys.exec("python3 /usr/bin/xiaobu-net/app/ipv6_addr.py resolve '" .. v .. "' 2>/dev/null") or ""
+    local ip = out:gsub("%s+", "")
+    if ip ~= "" and ip:find(":") then return ip end
+    return ""
+end
+local function _open_lan_ipv4()
+    local ip = tostring(sys.exec("uci get network.lan.ipaddr 2>/dev/null") or "")
+    ip = ip:match("^%s*([^%s]+)") or ""
+    if ip:match("^%d+%.%d+%.%d+%.%d+$") then return ip end
+    local out = sys.exec("ubus call network.interface.lan status 2>/dev/null") or ""
+    local ok, t = pcall(function() return require("luci.jsonc").parse(out) end)
+    if ok and type(t) == "table" then
+        for _, a in ipairs(t["ipv4-address"] or {}) do
+            local s = tostring(a.address or "")
+            if s:match("^%d+%.%d+%.%d+%.%d+$") then return s end
+        end
+    end
+    return ""
+end
+local function _host_split(h)
+    h = tostring(h or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if h:sub(1, 1) == "[" then
+        return h:match("^%[([^%]]+)%]") or "", true
+    end
+    local _, cnt = h:gsub(":", "")
+    if cnt > 1 then return h, true end
+    return h:match("^([^:]+)") or "", false
+end
+local function _is_local_addr(addr)
+    addr = tostring(addr or ""):match("^%s*(.-)%s*$")
+    if addr == "" then return false end
+    local low = addr:lower()
+    if low == "localhost" or low == "127.0.0.1" or low == "::1" then return true end
+    local lan = _open_lan_ipv4()
+    if lan ~= "" and addr == lan then return true end
+    local out = sys.exec("ip -4 -o addr show 2>/dev/null") or ""
+    for line in out:gmatch("[^\r\n]+") do
+        local ip = line:match("inet%s+([0-9%.]+)/")
+        if ip and ip == addr then return true end
+    end
+    return false
+end
+local function _fmt_public_prefix(scheme, host, port, is_https)
+    host = tostring(host or ""):match("^%s*(.-)%s*$")
+    if host == "" then return "" end
+    if host:find(":") and host:sub(1, 1) ~= "[" then host = "[" .. host .. "]" end
+    local p = tonumber(port) or 0
+    local default_p = is_https and 443 or 80
+    local prefix = (scheme or (is_https and "https" or "http")) .. "://" .. host
+    if p >= 1 and p ~= default_p then prefix = prefix .. ":" .. tostring(p) end
+    return prefix
+end
+local function _forward_open_prefix(wp)
+    wp = tonumber(wp) or 0
+    local cands = {}
+    -- 1) 端口转发规则(target 指向本机页面端口)
+    uci_c:foreach("xiaobunet", "portmap", function(s)
+        if tostring(s.enabled or "1") ~= "0" and _is_local_addr(s.target_addr)
+           and (tonumber(s.target_port) or 0) == wp then
+            local la = tostring(s.listen_addr or "")
+            local lp = tonumber(s.listen_port) or 0
+            if la ~= "" and lp >= 1 and lp <= 65535 then
+                local prefix = _fmt_public_prefix("http", la, lp, false)
+                if prefix ~= "" then
+                    cands[#cands + 1] = {key = (lp == 80 and 0 or 1000000) + lp, prefix = prefix}
+                end
+            end
+        end
+    end)
+    -- 2) 反向代理规则(target 指向本机页面端口)
+    uci_c:foreach("xiaobunet", "rprule", function(s)
+        if tostring(s.enabled or "1") ~= "0" and _is_local_addr(s.target_addr)
+           and (tonumber(s.target_port) or 0) == wp then
+            local la = tostring(s.listen_addr or "")
+            local lp = tonumber(s.listen_port) or 0
+            local https = (tostring(s.listen_scheme or "http"):lower() == "https")
+            if la ~= "" and lp >= 1 and lp <= 65535 then
+                local prefix = _fmt_public_prefix(https and "https" or "http", la, lp, https)
+                if prefix ~= "" then
+                    cands[#cands + 1] = {key = (https and 0 or 1000000) + lp, prefix = prefix}
+                end
+            end
+        end
+    end)
+    -- 3) DDNS 绑定当前 IPv6 监听条目 -> 该条目地址的 80 由本服务页面 nginx 监听
+    local v = tostring(xb_ipv6 or "")
+    if v:match("^item:") then
+        local iid = v:sub(6)
+        local recs = _read_json("/app/data/xiaobu-net/ddns/records.json")
+        if type(recs) == "table" then
+            for _, r in ipairs(recs) do
+                if type(r) == "table" and r.enabled ~= false
+                   and tostring(r.ipv6_item_id or "") == iid then
+                    local dom = tostring(r.domain or ""):gsub("/+$", "")
+                    if dom ~= "" then
+                        local prefix = _fmt_public_prefix("http", dom, 80, false)
+                        if prefix ~= "" then
+                            cands[#cands + 1] = {key = 2000000, prefix = prefix}
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(cands, function(a, b) return a.key < b.key end)
+    return cands[1] and cands[1].prefix or ""
+end
+local open_url = ""
+do
+    local host_hdr = require("luci.http").getenv("HTTP_HOST") or require("luci.http").getenv("SERVER_NAME") or ""
+    local hname, hv6 = _host_split(host_hdr)
+    local p = tostring(xb_port)
+    if hname ~= "" and (hname == "localhost" or hname:match("^%d+%.%d+%.%d+%.%d+$") or hname:find(":", 1, true)) then
+        local h = hv6 and ("[" .. hname .. "]") or hname
+        open_url = "http://" .. h .. ":" .. p .. "/"
+    else
+        local stun = _stun_open_prefix(xb_port)
+        if stun == "" then stun = _forward_open_prefix(xb_port) end
+        if stun ~= "" then
+            open_url = stun .. "/"
+        else
+            local v6 = _open_ipv6_from_listen(xb_ipv6)
+            if v6 ~= "" then
+                open_url = "http://[" .. v6 .. "]:" .. p .. "/"
+            else
+                local lan = _open_lan_ipv4()
+                if lan ~= "" then
+                    open_url = "http://" .. lan .. ":" .. p .. "/"
+                elseif hname ~= "" then
+                    open_url = "http://" .. hname .. ":" .. p .. "/"
+                end
+            end
+        end
+    end
+end
+
+-- 当前用户名(默认 666)
+local xb_user = "666"
+do
+    local f = io.open("/app/data/xiaobu-net/auth.json", "r")
+    if f then
+        local s = f:read("*a")
+        f:close()
+        local ok, t = pcall(function() return require("luci.jsonc").parse(s) end)
+        if ok and type(t) == "table" and t.username and t.username ~= "" then
+            xb_user = tostring(t.username)
+        end
+    end
+end
+-%>
+<style>
+/* 隐藏 CBI 默认的 Save & Apply / Save / Reset 按钮区 */
+div.cbi-page-actions { display:none !important; }
+
+.xb-page { max-width: 1100px; margin: 0 auto; padding: 0 10px 28px; color: #333; }
+
+/* 顶部: 说明 + 右上角卸载; 第二行: 打开 + 重启 */
+.xb-top { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 0 0 10px; }
+.xb-desc { color: #666; font-size: 13px; margin: 0; }
+.xb-btn-restart { height: 36px; padding: 0 20px; background: #1a73e8; color: #fff; border: none;
+                  border-radius: 4px; cursor: pointer; font-size: 14px; }
+.xb-btn-restart:hover { background: #1557b0; }
+.xb-btn-restart:disabled { opacity: .55; cursor: default; }
+.xb-link-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 0 0 16px; }
+
+/* 左右两个大容器 */
+.xb-grid { display: flex; gap: 18px; align-items: stretch; flex-wrap: wrap; }
+.xb-card { flex: 1 1 420px; min-width: 320px; border: 1px solid #e5e5e5; border-radius: 8px;
+          background: #fff; padding: 16px 18px 18px; box-sizing: border-box; }
+.xb-card-title { font-size: 15px; font-weight: 600; color: #1f2d3d; margin: 0 0 14px;
+                 padding-left: 9px; border-left: 3px solid #1a73e8; line-height: 1.3; }
+
+/* 表单行: 标签 96 + 统一宽度输入框 */
+.xb-line { display: flex; align-items: flex-start; margin-bottom: 10px; }
+.xb-label { width: 96px; flex-shrink: 0; text-align: right; padding-right: 14px; font-size: 13px;
+            line-height: 36px; color: #444; white-space: nowrap; }
+.xb-field { flex: 1; min-width: 0; }
+.xb-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 36px; }
+
+.xb-input { height: 36px; padding: 0 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 13px;
+            box-sizing: border-box; width: 220px; max-width: 100%; background: #fff; }
+.xb-input:focus { outline: none; border-color: #1a73e8; box-shadow: 0 0 0 2px rgba(26,115,232,.12); }
+.xb-pw-wrap { position: relative; display: inline-flex; align-items: center; width: 220px; max-width: 100%; }
+.xb-pw-wrap .xb-input { width: 100%; padding-right: 34px; }
+.xb-pw-eye { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; cursor: pointer; padding: 4px; line-height: 0; color: #999; display: inline-flex; align-items: center; justify-content: center; }
+.xb-pw-eye:hover { color: #555; }
+.xb-pw-eye svg { width: 18px; height: 18px; display: block; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.xb-select { width: 220px; }
+
+.xb-btn { height: 36px; padding: 0 16px; background: #1a73e8; color: #fff; border: none; border-radius: 4px;
+          font-size: 13px; cursor: pointer; white-space: nowrap; }
+.xb-btn:hover { opacity: .9; }
+.xb-btn:disabled { opacity: .55; cursor: default; }
+.xb-btn-danger { height: 34px; padding: 0 20px; background: #d93025; color: #fff; border: none;
+                 border-radius: 4px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.xb-btn-danger:hover { background: #c5221f; }
+
+.xb-hint { font-size: 12px; color: #999; margin-top: 3px; }
+.xb-note { font-size: 12px; color: #c62828; margin-top: 3px; }
+.xb-msg { font-size: 12px; min-width: 84px; }
+.xb-ok { color: #137333; }
+.xb-err { color: #d93025; }
+.xb-check { width: 16px; height: 16px; cursor: pointer; }
+
+.xb-acc-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px;
+               font-weight: 600; color: #333; margin: 2px 0 14px; }
+.xb-acc-default { font-size: 12px; color: #999; font-weight: normal; }
+.xb-btn-row { margin-top: 8px; }
+.xb-pw-col { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.xb-acc-msg { font-size: 12px; min-height: 18px; margin-top: 4px; }
+.xb-divider { border-top: 1px solid #eee; margin: 14px 0; }
+
+@media (max-width: 900px) {
+    .xb-grid { flex-direction: column; }
+}
+</style>
+
+<div class="xb-page">
+    <div class="xb-top">
+        <div class="xb-desc">这里可以修改端口、控制服务启停，以及管理登录账户</div>
+        <button type="button" class="xb-btn-danger" id="xb-uninstall">卸载</button>
+    </div>
+
+    <div class="xb-link-row">
+        <button type="button" class="xb-btn" id="xb-openpage" data-url="<%=_esc(open_url)%>">打开管理网页 ▸</button>
+        <button type="button" class="xb-btn-restart" id="xb-restart">🔄 重启服务</button>
+    </div>
+
+    <div class="xb-grid">
+        <!-- 左: 基本设置 -->
+        <div class="xb-card">
+            <div class="xb-card-title">基本设置</div>
+
+            <div class="xb-line">
+                <div class="xb-label">启用服务</div>
+                <div class="xb-field">
+                    <label style="display:inline-flex;align-items:center;line-height:36px;cursor:pointer">
+                        <input type="checkbox" id="xb-enabled" class="xb-check" <% if xb_en then %>checked<% end %>>
+                    </label>
+                </div>
+            </div>
+
+            <div class="xb-line">
+                <div class="xb-label">监听端口</div>
+                <div class="xb-field">
+                    <div class="xb-inline">
+                        <input type="number" id="xb-port" class="xb-input" min="1" max="65535" value="<%=xb_port%>">
+                        <button type="button" class="xb-btn" data-key="port" data-input="xb-port">保存</button>
+                    </div>
+                    <div class="xb-hint">默认 1235</div>
+                    <span class="xb-msg" id="msg-port"></span>
+                </div>
+            </div>
+
+            <div class="xb-line">
+                <div class="xb-label">公网下载端口</div>
+                <div class="xb-field">
+                    <div class="xb-inline">
+                        <input type="number" id="xb-dlport" class="xb-input" min="1" max="65535" value="<%=xb_dl%>">
+                        <button type="button" class="xb-btn" data-key="download_port" data-input="xb-dlport">保存</button>
+                    </div>
+                    <div class="xb-hint">默认 8090</div>
+                    <span class="xb-msg" id="msg-download_port"></span>
+                </div>
+            </div>
+
+            <div class="xb-line">
+                <div class="xb-label">IPv6 监听</div>
+                <div class="xb-field">
+                    <div class="xb-inline">
+                        <select id="xb-ipv6" data-cur="<%=xb_ipv6%>" class="xb-input xb-select">
+                            <option value="none" <% if not xb_ipv6_matched then %>selected<% end %>>不监听 IPv6 地址</option>
+<% if #ipv6_items > 0 then %>
+                            <optgroup label="多IPv6条目">
+<% for _, it in ipairs(ipv6_items) do %>
+                                <option value="item:<%=_esc(it.key)%>"<% if xb_ipv6 == "item:" .. it.key then %> selected<% end %>><%=_esc(it.label)%> (<%=_esc(it.ipv6)%>)</option>
+<% end %>
+                            </optgroup>
+<% end %>
+                        </select>
+                        <button type="button" class="xb-btn" id="xb-ipv6-save">保存</button>
+                    </div>
+                    <div class="xb-hint">默认不监听 IPv6; 选中某条后 页面/下载/80 端口只监听该地址</div>
+                    <div id="xb-ipv6-note" class="xb-note"<% if #ipv6_items > 0 then %> style="display:none;"<% end %>>请先在小布的网络设置中添加多IPV6地址</div>
+                    <span class="xb-msg" id="msg-ipv6_listen"></span>
+                </div>
+            </div>
+        </div>
+
+        <!-- 右: 账户管理 -->
+        <div class="xb-card">
+            <div class="xb-card-title">账户管理</div>
+            <div class="xb-acc-head"><span>👤 登录账户</span><span class="xb-acc-default">默认账密为 666/666</span></div>
+
+            <div class="xb-line">
+                <div class="xb-label">用户名</div>
+                <div class="xb-field">
+                    <input type="text" id="xb-username" class="xb-input" value="<%=xb_user%>" maxlength="20">
+                    <div class="xb-btn-row">
+                        <button type="button" class="xb-btn" id="xb-save-user">💾 更改用户名</button>
+                    </div>
+                    <div class="xb-acc-msg" id="msg-username"></div>
+                </div>
+            </div>
+
+            <div class="xb-divider"></div>
+
+            <div class="xb-line">
+                <div class="xb-label">更改密码</div>
+                <div class="xb-field">
+                    <div class="xb-pw-col">
+                        <div class="xb-pw-wrap"><input type="password" id="xb-oldpw" class="xb-input" placeholder="旧密码"><button type="button" class="xb-pw-eye" data-pw="xb-oldpw" title="显示密码" aria-label="显示密码"></button></div>
+                        <div class="xb-pw-wrap"><input type="password" id="xb-newpw" class="xb-input" placeholder="新密码" minlength="3"><button type="button" class="xb-pw-eye" data-pw="xb-newpw" title="显示密码" aria-label="显示密码"></button></div>
+                        <div class="xb-pw-wrap"><input type="password" id="xb-cfmpw" class="xb-input" placeholder="确认新密码" minlength="3"><button type="button" class="xb-pw-eye" data-pw="xb-cfmpw" title="显示密码" aria-label="显示密码"></button></div>
+                        <button type="button" class="xb-btn" id="xb-save-pw">💾 更改密码</button>
+                    </div>
+                    <div class="xb-acc-msg" id="msg-password"></div>
+                    <div class="xb-hint" style="margin-left:110px">修改后请使用新用户名/新密码登录小布的网络设置</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script type="text/javascript">
+(function(){
+    var OPEN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>';
+    var OFF = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 6.1A9.7 9.7 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-2.7 3.4M6.2 7.4A17.4 17.4 0 0 0 2.5 12S6 18.5 12 18.5c1.4 0 2.7-.3 3.9-.9"/><path d="M14.1 14.1a2.8 2.8 0 0 1-4.2-4.2"/></svg>';
+    function paint(btn, visible){
+        btn.innerHTML = visible ? OFF : OPEN;
+        var t = visible ? '隐藏密码' : '显示密码';
+        btn.title = t; btn.setAttribute('aria-label', t);
+    }
+    var btns = document.querySelectorAll('.xb-pw-eye');
+    for(var i = 0; i < btns.length; i++){
+        (function(btn){
+            var inp = document.getElementById(btn.getAttribute('data-pw'));
+            if(!inp){ return; }
+            paint(btn, false);
+            btn.onclick = function(){
+                var show = inp.type === 'password';
+                inp.type = show ? 'text' : 'password';
+                paint(btn, show);
+            };
+        })(btns[i]);
+    }
+})();
+(function(){
+    function apiBase(){
+        var p = window.location.pathname;
+        var idx = p.indexOf('/admin/network/xiaobunet');
+        if(idx > -1){ return p.slice(0, idx) + '/admin/network/xiaobunet/xbapi'; }
+        return p.replace(/\/$/, '') + '/xbapi';
+    }
+    var BASE = apiBase();
+
+    function doReq(path, body){
+        var opt = {method: body ? 'POST' : 'GET', headers:{'Content-Type':'application/json'}};
+        if(body){ opt.body = JSON.stringify(body); }
+        return fetch(BASE + '/' + path, opt).then(function(r){ return r.json(); });
+    }
+
+    function setMsg(id, text, ok){
+        var m = document.getElementById(id);
+        if(!m) return;
+        m.textContent = text;
+        m.className = 'xb-msg' + (ok ? ' xb-ok' : ' xb-err');
+    }
+
+    function save(key, inputId, btn){
+        var el = document.getElementById(inputId);
+        var val = el ? String(el.value).trim() : '';
+        btn.disabled = true;
+        setMsg('msg-'+key, '保存中...', true);
+        doReq('save', {key:key, value:val}).then(function(d){
+            if(d && d.success){
+                setMsg('msg-'+key, '✓ 已保存并重启', true);
+            } else {
+                setMsg('msg-'+key, '✗ ' + (d && d.message || '保存失败'), false);
+            }
+        }).catch(function(){
+            setMsg('msg-'+key, '✗ 网络错误', false);
+        }).finally(function(){
+            setTimeout(function(){ btn.disabled = false; }, 1200);
+        });
+    }
+
+    var en = document.getElementById('xb-enabled');
+    if(en){ en.addEventListener('change', function(){
+        doReq('save', {key:'enabled', value: en.checked ? '1' : '0'}).then(function(d){
+            if(!d || !d.success){ en.checked = !en.checked; }
+        }).catch(function(){ en.checked = !en.checked; });
+    }); }
+
+    document.querySelectorAll('.xb-btn[data-key]').forEach(function(btn){
+        btn.addEventListener('click', function(){
+            save(btn.getAttribute('data-key'), btn.getAttribute('data-input'), btn);
+        });
+    });
+
+    var op = document.getElementById('xb-openpage');
+    if(op){ op.addEventListener('click', function(){
+        var u = op.getAttribute('data-url') || '';
+        if(!u){
+            var port = (document.getElementById('xb-port').value || '1235').trim();
+            var host = window.location.hostname;
+            var clean = host.charAt(0)==='[' && host.charAt(host.length-1)===']' ? host.slice(1,-1) : host;
+            u = (clean.indexOf(':') > -1 ? 'http://['+clean+']:' : 'http://'+clean+':') + port + '/';
+        }
+        window.open(u, '_blank');
+    }); }
+
+    var ipv6Save = document.getElementById('xb-ipv6-save');
+    if(ipv6Save){ ipv6Save.addEventListener('click', function(){
+        save('ipv6_listen', 'xb-ipv6', ipv6Save);
+    }); }
+
+    var saveUser = document.getElementById('xb-save-user');
+    if(saveUser){ saveUser.addEventListener('click', function(){
+        var nu = (document.getElementById('xb-username').value || '').trim();
+        if(!nu){ setMsg('msg-username', '用户名不能为空', false); return; }
+        saveUser.disabled = true;
+        setMsg('msg-username', '保存中...', true);
+        doReq('pw', {action:'username', new_username:nu}).then(function(d){
+            if(d && d.success){ setMsg('msg-username', '✓ ' + d.message, true); }
+            else { setMsg('msg-username', '✗ ' + (d && d.message || '修改失败'), false); }
+        }).catch(function(){ setMsg('msg-username', '✗ 网络错误', false); })
+          .finally(function(){ saveUser.disabled = false; });
+    }); }
+
+    var savePw = document.getElementById('xb-save-pw');
+    if(savePw){ savePw.addEventListener('click', function(){
+        var o = document.getElementById('xb-oldpw').value;
+        var n = document.getElementById('xb-newpw').value;
+        var c = document.getElementById('xb-cfmpw').value;
+        if(!o){ setMsg('msg-password', '请输入旧密码', false); return; }
+        if((n || '').length < 3){ setMsg('msg-password', '新密码至少3位', false); return; }
+        if(n !== c){ setMsg('msg-password', '两次输入的新密码不一致', false); return; }
+        savePw.disabled = true;
+        setMsg('msg-password', '保存中...', true);
+        doReq('pw', {action:'password', old_password:o, new_password:n, confirm_password:c}).then(function(d){
+            if(d && d.success){
+                setMsg('msg-password', '✓ ' + d.message, true);
+                document.getElementById('xb-oldpw').value = '';
+                document.getElementById('xb-newpw').value = '';
+                document.getElementById('xb-cfmpw').value = '';
+            } else {
+                setMsg('msg-password', '✗ ' + (d && d.message || '修改失败'), false);
+            }
+        }).catch(function(){ setMsg('msg-password', '✗ 网络错误', false); })
+          .finally(function(){ savePw.disabled = false; });
+    }); }
+
+    // 重启「小布的网络设置」全部服务(对外 nginx + 后端 + 端口转发/反向代理 nginx)
+    var rs = document.getElementById('xb-restart');
+    if(rs){ rs.addEventListener('click', function(){
+        if(!confirm('确定要重启「小布的网络设置」的全部服务吗？\n(网页/端口转发/反向代理, 约 3-10 秒)')){ return; }
+        rs.disabled = true; rs.textContent = '⏳ 重启中...';
+        doReq('restart', {}).then(function(d){
+            rs.textContent = (d && d.success) ? '✅ 已重启' : ('❌ ' + (d && d.message || '重启失败'));
+        }).catch(function(){
+            rs.textContent = '❌ 网络错误';
+        }).finally(function(){
+            setTimeout(function(){ rs.disabled = false; rs.textContent = '🔄 重启服务'; }, 4000);
+        });
+    }); }
+
+    var un = document.getElementById('xb-uninstall');
+    if(un){ un.addEventListener('click', function(){
+        if(!confirm('确定要卸载「小布的网络设置」吗?\n将清除本项目所有数据,不可恢复!')){ return; }
+        if(!confirm('再次确认: 真的要彻底卸载吗?')){ return; }
+        un.disabled = true; un.textContent = '卸载中...';
+        doReq('uninstall', {}).then(function(d){
+            if(d && d.success){
+                alert('卸载完成,所有数据已清除');
+                var base = window.location.pathname.split('/admin/')[0];
+                window.location.href = base + '/';
+            } else {
+                un.disabled = false; un.textContent = '卸载';
+                alert('卸载失败: ' + (d && d.message || '未知错误'));
+            }
+        }).catch(function(){
+            un.disabled = false; un.textContent = '卸载';
+            alert('卸载失败: 网络错误');
+        });
+    }); }
+})();
+</script>

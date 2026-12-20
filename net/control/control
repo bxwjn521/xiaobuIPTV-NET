@@ -1,0 +1,8 @@
+Package: xiaobu-net
+Version: 1.0.0
+Depends: nginx-full, curl, openssl-util, ca-bundle, ca-certificates, bash
+Architecture: x86_64
+Section: net
+Priority: optional
+Maintainer: 小布 <xiaobu@example.com>
+Description: 小布的网络设置 - OpenWrt网络配置管理器(接口/IPv6/DDNS/端口转发/共享目录)

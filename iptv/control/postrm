@@ -1,0 +1,153 @@
+#!/bin/sh
+# Post-remove script for iptv-server
+# 彻底清理本项目安装的所有东西（程序/LuCI/依赖/JRE/apktool/nginx/数据）
+# opkg 卸载后执行；手动安装时也可直接运行本脚本达到同样效果
+
+echo "[iptv-server] 开始彻底卸载清理..."
+
+# ==================================================================
+# 1. 停止本项目服务与进程
+# ==================================================================
+if [ -f /etc/init.d/iptv-server ]; then
+	/etc/init.d/iptv-server stop >/dev/null 2>&1
+fi
+# 停掉本项目的 nginx(独立实例)
+if [ -f /run/iptv-server-nginx.pid ]; then
+	pid=$(cat /run/iptv-server-nginx.pid 2>/dev/null)
+	[ -n "$pid" ] && kill "$pid" 2>/dev/null
+	rm -f /run/iptv-server-nginx.pid
+fi
+# 停掉本项目的 udpxy 进程(释放端口); igmpproxy 本次不装, 不处理
+# 注意: BusyBox 无 pkill, 用遍历 /proc 按命令行特征精确杀
+for _udpxy_pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    if tr "\0" " " < /proc/$_udpxy_pid/cmdline 2>/dev/null | grep -q "udpxy"; then
+        kill "$_udpxy_pid" 2>/dev/null
+    fi
+done
+
+# ==================================================================
+# 2. 处理 udpxy 归属：本 ipk 安装的移除；系统原有的恢复；未知只 enable
+#    标记由 prerm 保留，postrm 读取后再删，避免误恢复本项目安装的 udpxy
+# ==================================================================
+DEP_MARK_FILE=/etc/iptv-server/managed-deps.json
+_dep_origin=$(sed -n 's/.*"udpxy"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p' "$DEP_MARK_FILE" 2>/dev/null | head -1)
+echo "[iptv-server] 处理 udpxy 归属: ${_dep_origin:-unknown}"
+if [ "$_dep_origin" = "project_installed" ]; then
+    opkg remove --force-depends udpxy >/dev/null 2>&1
+elif [ -f /etc/init.d/udpxy ]; then
+    /etc/init.d/udpxy enable >/dev/null 2>&1
+    [ "$_dep_origin" = "pre_installed" ] && /etc/init.d/udpxy start >/dev/null 2>&1
+fi
+rm -f "$DEP_MARK_FILE" 2>/dev/null
+
+# ==================================================================
+# 3. 删除程序本体
+# ==================================================================
+rm -rf /usr/bin/iptv-server
+
+# ==================================================================
+# 4. 删除 LuCI 页面文件
+# ==================================================================
+rm -f /usr/lib/lua/luci/controller/iptv-server.lua
+rm -f /usr/lib/lua/luci/model/cbi/iptv-server.lua
+rm -f /usr/lib/lua/luci/menu.d/iptv-server.json
+rm -f /usr/lib/lua/luci/menu.d/10_iptv-server.lua
+
+# ==================================================================
+# 5. 删除 CGI / 服务脚本 / UCI 配置
+# ==================================================================
+rm -f /www/cgi-bin/iptv_pw.cgi
+rm -f /www/cgi-bin/iptv_port.cgi
+rm -f /www/cgi-bin/iptv_ipv6.cgi
+rm -f /etc/init.d/iptv-server
+# UCI 配置只在真正卸载时删除。opkg 升级时会以 "upgrade" 参数调用本脚本,
+# 若无条件删除, 升级后 postinst 会重建最小配置, 导致 ipv6_listen 等用户配置丢失
+# (2026-11-28 升级后 IPTV 域名的 IPv6 监听消失, 即此原因)。
+if [ "$1" = "remove" ] || [ -z "$1" ]; then
+	rm -f /etc/config/iptvserver
+fi
+# 删除开机自启软链(init.d 删除后会变成死链接, 开机时报错)
+rm -f /etc/rc.d/K10iptv-server /etc/rc.d/S90iptv-server 2>/dev/null
+
+# ==================================================================
+# 6. 删除 JRE 与 Java 软链(仅删我们建的)
+# ==================================================================
+# 仅当本项目安装过 JRE(有标记)才删除，避免误删系统同名目录
+if [ -f /etc/iptv-server/jre-managed ]; then
+    rm -rf /usr/lib/jvm/jre-lite
+    rm -f /usr/lib/jvm/iptv-jre
+    rm -f /etc/iptv-server/jre-managed
+fi
+# 仅删除指向我们 JRE 的 /usr/local/bin/java(避免误删系统 Java)
+if [ -L /usr/local/bin/java ] && [ "$(readlink /usr/local/bin/java)" = "/usr/lib/jvm/iptv-jre/bin/java" ]; then
+	rm -f /usr/local/bin/java
+fi
+
+# ==================================================================
+# 7. 删除 apktool
+# ==================================================================
+rm -f /usr/bin/apktool.jar
+rm -f /usr/bin/apktool
+
+# ==================================================================
+# 8. 删除独立 nginx 配置(仅本项目: iptv-stream.conf + iptv-server-stream 独立目录)
+#    绝不删公共 /etc/nginx/stream.d(那可能是系统或其他项目的 stream 配置目录)
+# ==================================================================
+rm -f /etc/nginx/iptv-stream.conf
+rm -rf /etc/nginx/iptv-server-stream
+rm -f /run/iptv-server-nginx.pid
+rm -f /var/log/iptv-server-nginx.log
+
+# 删除随包安装的 nginx stream 模块
+# 注意: 项目2(小布)也依赖该模块；若其仍在安装则保留，避免卸载本项目把小布搞坏
+if [ ! -d /usr/bin/xiaobu-net ] && [ ! -f /etc/init.d/xiaobu-net ]; then
+	rm -f /usr/lib/nginx/modules/ngx_stream_module.so 2>/dev/null
+fi
+
+# ==================================================================
+# 9. 删除离线依赖目录
+# ==================================================================
+rm -rf /usr/lib/IPTV
+
+# ==================================================================
+# 10. 删除运行数据(图标/配置/数据库 + APK打包目录)
+#    只删本项目在 /app/data 下用到的子目录(json/xml/m3u/logs/config/icons/share),
+#    绝不 rm -rf /app/data 整个目录(以免误删其他项目如 xiaobu-net 的 /app/data/xiaobu-net)。
+# ==================================================================
+for d in json xml m3u logs config icons share; do
+    [ -d "/app/data/$d" ] && rm -rf "/app/data/$d" 2>/dev/null
+done
+# APK 打包专属数据目录(本项目独有, 独立于 /app/data)
+rm -rf /app/.ku9_data 2>/dev/null
+
+# ==================================================================
+# 11. 清理日志与运行目录
+# ==================================================================
+rm -f /var/log/iptv-server.log
+rm -rf /var/lib/iptv-server
+
+# 删除卸载相关的自身脚本(与 uninstall.sh 卸载时一致)
+rm -f /usr/bin/iptv-server-uninstall.sh
+rm -f /www/cgi-bin/iptv_uninstall.cgi
+# 清理手动卸载脚本留下的临时日志
+rm -f /tmp/iptv-uninstall.log 2>/dev/null
+
+# ==================================================================
+# 12. 清理本项目防火墙规则(只删带标签的规则, 绝不误删手动添加的规则)
+#     删除所有 name 以 iptvserver-owned- 开头(本项目标签) 以及旧版无标签名
+#     (iptv-server / iptv-server-fwd) 的规则; 其余规则一律不碰。
+# ==================================================================
+echo "[iptv-server] 清理本项目防火墙规则(仅带标签/本项目旧名: iptvserver-owned-*, iptv-server, iptv-server-fwd)..."
+# 先收集规则名，再逐个按名称重新查当前索引删除（避免删除后匿名索引前移导致删错/漏删）
+_names=$(uci show firewall 2>/dev/null | sed -n "s/^firewall\.@rule\[[0-9]*\]\.name='\(.*\)'\$/\1/p" | grep -E '^(iptvserver-owned-|iptv-server$|iptv-server-fwd$)')
+for _name in $_names; do
+    _idx=$(uci show firewall 2>/dev/null | sed -n "s/^firewall\.@rule\[\([0-9]*\)\]\.name='${_name}'\$/\1/p" | head -1)
+    if [ -n "$_idx" ]; then
+        uci delete "firewall.@rule[$_idx]" 2>/dev/null && echo "  [OK] 已删除防火墙规则: $_name"
+    fi
+done
+uci commit firewall 2>/dev/null
+/etc/init.d/firewall reload >/dev/null 2>&1
+
+echo "[iptv-server] 卸载清理完成！"
+exit 0

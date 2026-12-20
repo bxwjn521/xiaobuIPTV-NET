@@ -1,0 +1,8 @@
+Package: iptv-server
+Version: 1.0.0
+Depends: 
+Architecture: x86_64
+Section: net
+Priority: optional
+Maintainer: IPTV Server <iptv-server@example.com>
+Description: IPTV EPG management system with IGMP proxy, port forwarding, APK build support

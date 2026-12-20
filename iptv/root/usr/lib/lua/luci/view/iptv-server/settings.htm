@@ -1,0 +1,434 @@
+<%#
+IPTV 管理系统 - LuCI 设置页(布局与项目2 新版一致)
+顶部: 说明 + 右上角卸载 + 访问链接
+左右两个大容器: 基本设置 / 账户管理
+-%>
+<%
+local uci = require("luci.model.uci").cursor()
+local _en = uci:get("iptvserver", "config", "enabled")
+local enabled = (_en == nil) or (_en == "1")
+local port = uci:get("iptvserver", "config", "port") or "1232"
+local ipv6 = uci:get("iptvserver", "config", "ipv6_listen") or "none"
+if ipv6 == "all" or ipv6 == "" then ipv6 = "none" end
+
+-- IPv6 监听候选: 服务端直接读取项目2 多IPv6条目(排除 iStoreOS 条目),
+-- 不再由浏览器请求 当前访问域名:1235, 避免经域名访问时因端口不通导致列表加载失败
+local sys = require("luci.sys")
+local function _esc(s)
+    s = tostring(s or "")
+    s = s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+    s = s:gsub('"', "&quot;"):gsub("'", "&#39;")
+    return s
+end
+local ipv6_items = {}
+do
+    local out = sys.exec("python3 /usr/bin/iptv-server/app/ipv6_opts.py 2>/dev/null") or ""
+    for line in out:gmatch("[^\r\n]+") do
+        local g, k, label, ip = line:match("^([^|]*)|([^|]*)|(.*)|([^|]*)$")
+        if g == "item" and k and k ~= "" and k ~= "453c0321" and label and ip and ip ~= "" then
+            ipv6_items[#ipv6_items + 1] = {key = k, label = label, ipv6 = ip}
+        end
+    end
+end
+local ipv6_matched = false
+for _, it in ipairs(ipv6_items) do
+    if ipv6 == "item:" .. it.key then ipv6_matched = true end
+end
+
+-- “打开 IPTV 管理系统”按钮目标地址: 服务端计算, 不依赖浏览器用当前域名拼端口
+local function _read_json(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local s = f:read("*a")
+    f:close()
+    local ok, t = pcall(function() return require("luci.jsonc").parse(s) end)
+    if ok and type(t) == "table" then return t end
+    return nil
+end
+local function _stun_open_prefix(wp)
+    local data = _read_json("/app/data/xiaobu-net/stun/config.json")
+    if not data or type(data.tunnels) ~= "table" then return "" end
+    local best_key, best_prefix = nil, ""
+    wp = tonumber(wp) or 0
+    for _, t in ipairs(data.tunnels) do
+        if type(t) == "table" and t.enabled ~= false and type(t.domain) == "string" and t.domain ~= "" then
+            if (tonumber(t.target_port) or 0) == wp then
+                local https = (t.https == true)
+                local ep = tonumber(t.entry_port) or 0
+                local def_ep = https and 443 or 80
+                if ep < 1 or ep > 65535 then ep = def_ep end
+                local key = (https and 0 or 1000000) + ((ep == 443 or ep == 80) and 0 or 100000) + ep
+                if not best_key or key < best_key then
+                    local dom = t.domain:gsub("/+$", "")
+                    if dom:find(":") and dom:sub(1, 1) ~= "[" then dom = "[" .. dom .. "]" end
+                    local scheme = https and "https" or "http"
+                    local prefix = scheme .. "://" .. dom
+                    if ep ~= def_ep then prefix = prefix .. ":" .. tostring(ep) end
+                    best_key, best_prefix = key, prefix
+                end
+            end
+        end
+    end
+    return best_prefix
+end
+local function _open_ipv6_from_listen(val)
+    local v = tostring(val or "")
+    if v == "" or not v:match("^[%w_:%.%-]+$") then return "" end
+    local out = sys.exec("python3 /usr/bin/iptv-server/app/ipv6_resolve.py resolve '" .. v .. "' 2>/dev/null") or ""
+    local ip = out:gsub("%s+", "")
+    if ip ~= "" and ip:find(":") then return ip end
+    return ""
+end
+local function _open_lan_ipv4()
+    local ip = tostring(sys.exec("uci get network.lan.ipaddr 2>/dev/null") or "")
+    ip = ip:match("^%s*([^%s]+)") or ""
+    if ip:match("^%d+%.%d+%.%d+%.%d+$") then return ip end
+    local out = sys.exec("ubus call network.interface.lan status 2>/dev/null") or ""
+    local ok, t = pcall(function() return require("luci.jsonc").parse(out) end)
+    if ok and type(t) == "table" then
+        for _, a in ipairs(t["ipv4-address"] or {}) do
+            local s = tostring(a.address or "")
+            if s:match("^%d+%.%d+%.%d+%.%d+$") then return s end
+        end
+    end
+    return ""
+end
+local function _host_split(h)
+    h = tostring(h or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if h:sub(1, 1) == "[" then
+        return h:match("^%[([^%]]+)%]") or "", true
+    end
+    local _, cnt = h:gsub(":", "")
+    if cnt > 1 then return h, true end
+    return h:match("^([^:]+)") or "", false
+end
+local open_url = ""
+do
+    local host_hdr = require("luci.http").getenv("HTTP_HOST") or require("luci.http").getenv("SERVER_NAME") or ""
+    local hname, hv6 = _host_split(host_hdr)
+    local p = tostring(port)
+    if hname ~= "" and (hname == "localhost" or hname:match("^%d+%.%d+%.%d+%.%d+$") or hname:find(":", 1, true)) then
+        local h = hv6 and ("[" .. hname .. "]") or hname
+        open_url = "http://" .. h .. ":" .. p .. "/"
+    else
+        local stun = _stun_open_prefix(port)
+        if stun ~= "" then
+            open_url = stun .. "/"
+        else
+            local v6 = _open_ipv6_from_listen(ipv6)
+            if v6 ~= "" then
+                open_url = "http://[" .. v6 .. "]:" .. p .. "/"
+            else
+                local lan = _open_lan_ipv4()
+                if lan ~= "" then
+                    open_url = "http://" .. lan .. ":" .. p .. "/"
+                elseif hname ~= "" then
+                    open_url = "http://" .. hname .. ":" .. p .. "/"
+                end
+            end
+        end
+    end
+end
+
+-- 当前用户名(默认 666)
+local user = "666"
+do
+    local f = io.open("/app/data/config/auth.json", "r")
+    if f then
+        local s = f:read("*a")
+        f:close()
+        local ok, t = pcall(function() return require("luci.jsonc").parse(s) end)
+        if ok and type(t) == "table" and t.username and t.username ~= "" then
+            user = tostring(t.username)
+        end
+    end
+end
+
+-- 操作结果提示(controller redirect_msg 带 accmsg)
+local qs = luci.http.getenv("QUERY_STRING") or ""
+local msg = qs:match("accmsg=([%w_]+)")
+local msgs = {
+    ok_user = {"✅ 用户名修改成功", "ok"},
+    ok_pw   = {"✅ 密码修改成功，下次登录请使用新密码", "ok"},
+    ok_port = {"✅ 端口已保存并重启，请用新端口访问", "ok"},
+    ok_ipv6 = {"✅ IPv6 监听已保存并重启生效", "ok"},
+    err_ipv6 = {"❌ IPv6 监听值非法", "err"},
+    err_occupied = {"❌ 此条地址已经被占用，不可保存", "err"},
+    err_luci = {"❌ 该地址被 LuCI 首页占用，不可保存", "err"},
+    err_port = {"❌ 端口无效，应为 1-65535 的数字", "err"},
+    err_nofile = {"❌ 无法读取认证配置文件 auth.json", "err"},
+    err_user_empty = {"❌ 用户名不能为空", "err"},
+    err_user_long  = {"❌ 用户名最多20个字符", "err"},
+    err_old_empty  = {"❌ 请输入旧密码", "err"},
+    err_short  = {"❌ 新密码至少3位", "err"},
+    err_mismatch = {"❌ 两次输入的新密码不一致", "err"},
+    err_old    = {"❌ 旧密码错误", "err"},
+    err_save   = {"❌ 保存失败（权限或磁盘错误）", "err"},
+    err_bad    = {"❌ 非法请求", "err"},
+}
+local msg_html = ""
+if msg and msgs[msg] then
+    local okm = msgs[msg][2] == "ok"
+    msg_html = '<div class="xb-msgbar ' .. (okm and "xb-msgbar-ok" or "xb-msgbar-err") .. '">' .. msgs[msg][1] .. '</div>'
+end
+-%>
+<style>
+/* 隐藏 CBI 默认的 Save / Apply / Reset 按钮区 */
+div.cbi-page-actions { display:none !important; }
+
+.xb-page { max-width: 1100px; margin: 0 auto; padding: 0 10px 28px; color: #333; }
+.xb-top { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 0 0 10px; }
+.xb-desc { color: #666; font-size: 13px; margin: 0; }
+.xb-btn-restart { height: 36px; padding: 0 20px; background: #1a73e8; color: #fff; border: none;
+                  border-radius: 4px; cursor: pointer; font-size: 14px; }
+.xb-btn-restart:hover { background: #1557b0; }
+.xb-btn-restart:disabled { opacity: .55; cursor: default; }
+.xb-link-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 0 0 16px; }
+
+.xb-msgbar { padding: 8px 12px; border-radius: 6px; font-size: 13px; font-weight: 600; margin: 0 0 14px; }
+.xb-msgbar-ok { background: #e6f7e6; color: #1a7f37; }
+.xb-msgbar-err { background: #fdecea; color: #c62828; }
+
+.xb-grid { display: flex; gap: 18px; align-items: stretch; flex-wrap: wrap; }
+.xb-card { flex: 1 1 420px; min-width: 320px; border: 1px solid #e5e5e5; border-radius: 8px;
+          background: #fff; padding: 16px 18px 18px; box-sizing: border-box; }
+.xb-card-title { font-size: 15px; font-weight: 600; color: #1f2d3d; margin: 0 0 14px;
+                 padding-left: 9px; border-left: 3px solid #1a73e8; line-height: 1.3; }
+
+.xb-line { display: flex; align-items: flex-start; margin-bottom: 10px; }
+.xb-label { width: 96px; flex-shrink: 0; text-align: right; padding-right: 14px; font-size: 13px;
+            line-height: 36px; color: #444; white-space: nowrap; }
+.xb-field { flex: 1; min-width: 0; }
+.xb-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 36px; }
+
+.xb-input { height: 36px; padding: 0 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 13px;
+            box-sizing: border-box; width: 220px; max-width: 100%; background: #fff; }
+.xb-input:focus { outline: none; border-color: #1a73e8; box-shadow: 0 0 0 2px rgba(26,115,232,.12); }
+.xb-pw-wrap { position: relative; display: inline-flex; align-items: center; width: 220px; max-width: 100%; }
+.xb-pw-wrap .xb-input { width: 100%; padding-right: 34px; }
+.xb-pw-eye { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; cursor: pointer; padding: 4px; line-height: 0; color: #999; display: inline-flex; align-items: center; justify-content: center; }
+.xb-pw-eye:hover { color: #555; }
+.xb-pw-eye svg { width: 18px; height: 18px; display: block; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.xb-select { width: 220px; }
+
+.xb-btn { height: 36px; padding: 0 16px; background: #1a73e8; color: #fff; border: none; border-radius: 4px;
+          font-size: 13px; cursor: pointer; white-space: nowrap; }
+.xb-btn:hover { opacity: .9; }
+.xb-btn:disabled { opacity: .55; cursor: default; }
+.xb-btn-danger { height: 34px; padding: 0 20px; background: #d93025; color: #fff; border: none;
+                 border-radius: 4px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.xb-btn-danger:hover { background: #c5221f; }
+
+.xb-hint { font-size: 12px; color: #999; margin-top: 3px; }
+.xb-note { font-size: 12px; color: #c62828; margin-top: 3px; }
+.xb-check { width: 16px; height: 16px; cursor: pointer; }
+
+.xb-acc-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px;
+               font-weight: 600; color: #333; margin: 2px 0 14px; }
+.xb-acc-default { font-size: 12px; color: #999; font-weight: normal; }
+.xb-btn-row { margin-top: 8px; }
+.xb-pw-col { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.xb-divider { border-top: 1px solid #eee; margin: 14px 0; }
+
+@media (max-width: 900px) {
+    .xb-grid { flex-direction: column; }
+}
+</style>
+
+<div class="xb-page">
+    <div class="xb-top">
+        <div class="xb-desc">这里可以修改端口、控制服务启停，以及管理登录账户</div>
+        <button type="button" class="xb-btn-danger" onclick="iptvConfirmUninstall()">卸载本系统</button>
+    </div>
+
+    <%=msg_html%>
+
+    <div class="xb-link-row">
+        <button type="button" class="xb-btn" id="iptv-open-btn" data-url="<%=_esc(open_url)%>" onclick="iptvOpen()">打开 IPTV 管理系统 ▸</button>
+        <button type="button" class="xb-btn-restart" id="iptv-restart-btn" onclick="iptvRestart(this)">🔄 重启服务</button>
+    </div>
+
+    <div class="xb-grid">
+        <!-- 左: 基本设置 -->
+        <div class="xb-card">
+            <div class="xb-card-title">基本设置</div>
+
+            <div class="xb-line">
+                <div class="xb-label">启用服务</div>
+                <div class="xb-field">
+                    <label style="display:inline-flex;align-items:center;line-height:36px;cursor:pointer">
+                        <input type="checkbox" id="iptv-enabled" class="xb-check" <% if enabled then %>checked<% end %>
+                               onchange="iptvToggleEnabled(this)">
+                    </label>
+                </div>
+            </div>
+
+            <div class="xb-line">
+                <div class="xb-label">监听端口</div>
+                <div class="xb-field">
+                    <div class="xb-inline">
+                        <input type="text" id="iptv-port-input" class="xb-input" inputmode="numeric" value="<%=port%>">
+                        <button type="button" class="xb-btn" onclick="iptvSavePort()">保存</button>
+                    </div>
+                    <div class="xb-hint">默认 1232</div>
+                </div>
+            </div>
+
+            <div class="xb-line">
+                <div class="xb-label">IPv6 监听</div>
+                <div class="xb-field">
+                    <div class="xb-inline">
+                        <select id="iptv-ipv6" data-cur="<%=ipv6%>" class="xb-input xb-select">
+                            <option value="none" <% if not ipv6_matched then %>selected<% end %>>不监听 IPv6 地址</option>
+<% if #ipv6_items > 0 then %>
+                            <optgroup label="多IPv6条目">
+<% for _, it in ipairs(ipv6_items) do %>
+                                <option value="item:<%=_esc(it.key)%>"<% if ipv6 == "item:" .. it.key then %> selected<% end %>><%=_esc(it.label)%> (<%=_esc(it.ipv6)%>)</option>
+<% end %>
+                            </optgroup>
+<% end %>
+                        </select>
+                        <button type="button" class="xb-btn" onclick="iptvSaveIpv6()">保存</button>
+                    </div>
+                    <div class="xb-hint">默认不监听 IPv6; 选中某条后 页面/代理端口只监听该地址</div>
+                    <div id="iptv-ipv6-note" class="xb-note"<% if #ipv6_items > 0 then %> style="display:none;"<% end %>>请先在小布的网络设置中添加多IPV6地址</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 右: 账户管理 -->
+        <div class="xb-card">
+            <div class="xb-card-title">账户管理</div>
+            <div class="xb-acc-head"><span>👤 登录账户</span><span class="xb-acc-default">默认账密为 666/666</span></div>
+
+            <div class="xb-line">
+                <div class="xb-label">用户名</div>
+                <div class="xb-field">
+                    <input type="text" id="iptv_newuser" class="xb-input" value="<%=user%>" maxlength="20">
+                    <div class="xb-btn-row">
+                        <button type="button" class="xb-btn" onclick="iptvSaveUser()">💾 更改用户名</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="xb-divider"></div>
+
+            <div class="xb-line">
+                <div class="xb-label">更改密码</div>
+                <div class="xb-field">
+                    <div class="xb-pw-col">
+                        <div class="xb-pw-wrap"><input type="password" id="iptv_oldpw" class="xb-input" placeholder="旧密码"><button type="button" class="xb-pw-eye" data-pw="iptv_oldpw" title="显示密码" aria-label="显示密码"></button></div>
+                        <div class="xb-pw-wrap"><input type="password" id="iptv_newpw" class="xb-input" placeholder="新密码" minlength="3"><button type="button" class="xb-pw-eye" data-pw="iptv_newpw" title="显示密码" aria-label="显示密码"></button></div>
+                        <div class="xb-pw-wrap"><input type="password" id="iptv_cfmpw" class="xb-input" placeholder="确认新密码" minlength="3"><button type="button" class="xb-pw-eye" data-pw="iptv_cfmpw" title="显示密码" aria-label="显示密码"></button></div>
+                        <button type="button" class="xb-btn" onclick="iptvSavePw()">💾 更改密码</button>
+                    </div>
+                </div>
+            </div>
+            <div class="xb-hint" style="margin-left:110px">修改后请使用新用户名/新密码登录 IPTV 管理系统</div>
+        </div>
+    </div>
+</div>
+
+<script type="text/javascript">
+(function(){
+    var OPEN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>';
+    var OFF = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 6.1A9.7 9.7 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-2.7 3.4M6.2 7.4A17.4 17.4 0 0 0 2.5 12S6 18.5 12 18.5c1.4 0 2.7-.3 3.9-.9"/><path d="M14.1 14.1a2.8 2.8 0 0 1-4.2-4.2"/></svg>';
+    function paint(btn, visible){
+        btn.innerHTML = visible ? OFF : OPEN;
+        var t = visible ? '隐藏密码' : '显示密码';
+        btn.title = t; btn.setAttribute('aria-label', t);
+    }
+    var btns = document.querySelectorAll('.xb-pw-eye');
+    for(var i = 0; i < btns.length; i++){
+        (function(btn){
+            var inp = document.getElementById(btn.getAttribute('data-pw'));
+            if(!inp){ return; }
+            paint(btn, false);
+            btn.onclick = function(){
+                var show = inp.type === 'password';
+                inp.type = show ? 'text' : 'password';
+                paint(btn, show);
+            };
+        })(btns[i]);
+    }
+})();
+function iptvOpen(){
+    var btn = document.getElementById('iptv-open-btn');
+    var u = btn ? (btn.getAttribute('data-url') || '') : '';
+    if(u){ window.open(u, '_blank'); return; }
+    var inp = document.getElementById('iptv-port-input');
+    var p = inp ? (inp.value || '1232').trim() : '1232';
+    var host = location.hostname || '127.0.0.1';
+    if(host.indexOf(':') >= 0 && host.indexOf('[') < 0){ host = '[' + host + ']'; }
+    window.open('http://' + host + ':' + p + '/', '_blank');
+}
+function iptvSavePort(){
+    var inp = document.getElementById('iptv-port-input');
+    if(!inp){ alert('未找到端口输入框'); return; }
+    var p = (inp.value || '').trim();
+    if(!/^\d+$/.test(p)){ alert('端口必须是数字'); return; }
+    var n = parseInt(p, 10);
+    if(n < 1 || n > 65535){ alert('端口范围 1-65535'); return; }
+    window.location = '/cgi-bin/luci/admin/services/iptvserver/port?port=' + encodeURIComponent(p);
+}
+function iptvSaveIpv6(){
+    var sel = document.getElementById('iptv-ipv6');
+    if(!sel){ alert('未找到 IPv6 监听下拉框'); return; }
+    var v = sel.value || 'none';
+    window.location = '/cgi-bin/luci/admin/services/iptvserver/ipv6?ipv6=' + encodeURIComponent(v);
+}
+function iptvToggleEnabled(el){
+    var v = el.checked ? '1' : '0';
+    fetch('/cgi-bin/luci/admin/services/iptvserver/enabled?v=' + v, {credentials:'include'})
+        .then(function(r){ return r.json(); })
+        .catch(function(){ el.checked = !el.checked; });
+}
+function iptvSaveUser(){
+    var u = document.getElementById('iptv_newuser').value;
+    window.location = '/cgi-bin/luci/admin/services/iptvserver/pw?action=username&new_username=' + encodeURIComponent(u);
+}
+function iptvSavePw(){
+    var o = document.getElementById('iptv_oldpw').value;
+    var n = document.getElementById('iptv_newpw').value;
+    var c = document.getElementById('iptv_cfmpw').value;
+    if(!o){ alert('请输入旧密码'); return; }
+    if(n.length < 3){ alert('新密码至少3位'); return; }
+    if(n !== c){ alert('两次输入的新密码不一致'); return; }
+    var f = document.createElement('form');
+    f.method = 'POST'; f.action = '/cgi-bin/luci/admin/services/iptvserver/pw';
+    var fields = {action:'password', old_password:o, new_password:n, confirm_password:c};
+    try{
+        var tokEl = document.querySelector('form[name="cbi"] input[name="token"]');
+        if(tokEl && tokEl.value){ fields.token = tokEl.value; }
+        else if(window.L && L.env && L.env.token){ fields.token = L.env.token; }
+    }catch(e){}
+    for(var k in fields){
+        var i = document.createElement('input');
+        i.type = 'hidden'; i.name = k; i.value = fields[k];
+        f.appendChild(i);
+    }
+    document.body.appendChild(f); f.submit();
+}
+function iptvConfirmUninstall(){
+    if(!confirm('⚠️⚠️ 您确定要卸载 IPTV 管理系统吗？\n\n将彻底删除本项目及全部数据(图标/配置/数据库)，且无法恢复！')){ return; }
+    var code = prompt('🚨 请再次确认：输入 UNINSTALL 并点击确定即可卸载。\n(输入任意其他内容或点取消则取消卸载)');
+    if(code === null){ return; }
+    if(code.trim().toUpperCase() !== 'UNINSTALL'){ alert('❌ 确认文本不正确, 已取消卸载'); return; }
+    window.location = '/cgi-bin/luci/admin/services/iptvserver/uninstall';
+}
+// 重启 IPTV 全部服务(对外 nginx + 后端 uvicorn + 端口转发 nginx)
+function iptvRestart(btn){
+    if(!confirm('确定要重启 IPTV 的全部服务吗？\n(页面/流媒体/端口转发, 约 3-10 秒)')){ return; }
+    var old = btn.textContent;
+    btn.disabled = true; btn.textContent = '⏳ 重启中...';
+    fetch('/cgi-bin/luci/admin/services/iptvserver/restart', {credentials:'include'})
+        .then(function(r){ return r.json(); })
+        .then(function(d){
+            btn.textContent = (d && d.success) ? '✅ 已重启' : '❌ 重启失败';
+        })
+        .catch(function(){ btn.textContent = '❌ 重启失败'; })
+        .finally(function(){
+            setTimeout(function(){ btn.disabled = false; btn.textContent = old; }, 4000);
+        });
+}
+</script>

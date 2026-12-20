@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Cloudflare 域名托管与 API 令牌配置教程 · 小布的网络设置</title>
+<meta name="description" content="从注册 Cloudflare、托管域名、修改名称服务器到创建 API 令牌并回填到小布的网络设置，一次配置完成。">
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#f4f6fb;
+  --card:#ffffff;
+  --ink:#0f172a;
+  --ink-2:#334155;
+  --muted:#64748b;
+  --line:#e6eaf2;
+  --orange:#f38020;
+  --orange-2:#e8590c;
+  --orange-soft:#fff5eb;
+  --blue:#2563eb;
+  --blue-soft:#eff6ff;
+  --green:#15803d;
+  --green-soft:#f0fdf4;
+  --amber:#b45309;
+  --amber-soft:#fffbeb;
+  --radius:18px;
+  --shadow:0 12px 36px rgba(15,23,42,.07),0 2px 8px rgba(15,23,42,.04);
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+}
+html{scroll-behavior:smooth}
+body{font-family:var(--font);color:var(--ink);background:var(--bg);line-height:1.7;-webkit-font-smoothing:antialiasing;text-rendering:optimizeLegibility}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+img{max-width:100%}
+button{font-family:inherit}
+
+/* 顶部阅读进度 */
+.progress{position:fixed;top:0;left:0;right:0;height:3px;z-index:1200;pointer-events:none}
+.progress i{display:block;height:100%;width:100%;background:linear-gradient(90deg,var(--orange),#ffb25e);transform:scaleX(0);transform-origin:0 50%;transition:transform .08s linear}
+
+/* 背景 */
+body::before{content:"";position:fixed;inset:0;z-index:-2;background:
+  radial-gradient(900px 480px at 8% -5%,rgba(243,128,32,.10),transparent 60%),
+  radial-gradient(900px 520px at 100% 8%,rgba(37,99,235,.10),transparent 60%),
+  linear-gradient(180deg,#f7f9fd 0%,var(--bg) 42%,#f1f4fa 100%)}
+body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.35;background-image:linear-gradient(rgba(15,23,42,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(15,23,42,.045) 1px,transparent 1px);background-size:56px 56px;mask-image:linear-gradient(180deg,rgba(0,0,0,.9),transparent 72%);-webkit-mask-image:linear-gradient(180deg,rgba(0,0,0,.9),transparent 72%)}
+
+/* 顶部 Hero */
+.hero{position:relative;overflow:hidden;color:#fff;background:linear-gradient(135deg,#081733 0%,#0d254f 46%,#12336e 100%);isolation:isolate}
+.hero::before{content:"";position:absolute;inset:0;z-index:-2;background:
+  radial-gradient(560px 320px at 12% 8%,rgba(243,128,32,.32),transparent 65%),
+  radial-gradient(620px 420px at 88% 12%,rgba(59,130,246,.34),transparent 65%),
+  radial-gradient(480px 320px at 62% 110%,rgba(16,185,129,.16),transparent 70%)}
+.hero::after{content:"";position:absolute;inset:0;z-index:-1;opacity:.22;background-image:linear-gradient(rgba(255,255,255,.22) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.22) 1px,transparent 1px);background-size:64px 64px;mask-image:radial-gradient(ellipse at 60% 20%,#000 5%,transparent 72%);-webkit-mask-image:radial-gradient(ellipse at 60% 20%,#000 5%,transparent 72%)}
+.hero-cloud{position:absolute;right:-30px;top:58px;width:440px;max-width:44vw;z-index:-1;opacity:.10;pointer-events:none;filter:drop-shadow(0 20px 40px rgba(0,0,0,.25))}
+.topbar{max-width:1240px;margin:0 auto;padding:20px 28px 0;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.brand{display:flex;align-items:center;gap:10px;color:#fff;font-weight:650;font-size:15px;letter-spacing:.02em}
+.brand:hover{text-decoration:none}
+.brand-mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#f38020,#ffb25e);display:inline-flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:15px;box-shadow:0 6px 16px rgba(243,128,32,.38)}
+.crumb{font-size:12.5px;color:rgba(255,255,255,.58);letter-spacing:.02em}
+.top-actions{display:flex;align-items:center;gap:10px}
+.top-link{color:rgba(255,255,255,.82);font-size:13px;padding:7px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);transition:.2s}
+.top-link:hover{color:#fff;background:rgba(255,255,255,.14);text-decoration:none}
+.hero-inner{max-width:1240px;margin:0 auto;padding:58px 28px 112px;position:relative}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;letter-spacing:.08em;color:#ffd2ab;background:rgba(243,128,32,.14);border:1px solid rgba(255,154,78,.32);border-radius:999px;padding:5px 13px}
+.eyebrow .dot{width:6px;height:6px;border-radius:50%;background:#ffa94d;box-shadow:0 0 0 3px rgba(255,169,77,.22)}
+.hero h1{margin:18px 0 0;font-size:clamp(30px,4.4vw,50px);line-height:1.18;font-weight:800;letter-spacing:-.015em;max-width:780px}
+.hero h1 span{display:block;color:#ffbd85;background:linear-gradient(90deg,#ffd9b8,#ffc37d);-webkit-background-clip:text;background-clip:text}
+.lead{margin-top:18px;max-width:640px;color:rgba(226,238,255,.8);font-size:15.5px;line-height:1.85}
+.hero-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}
+.btn-primary,.btn-ghost{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 20px;border-radius:11px;font-size:14px;font-weight:600;transition:.2s;border:1px solid transparent}
+.btn-primary{background:linear-gradient(135deg,#f38020,#ff9f43);color:#fff;box-shadow:0 10px 26px rgba(243,128,32,.32)}
+.btn-primary:hover{text-decoration:none;transform:translateY(-1px);box-shadow:0 14px 30px rgba(243,128,32,.42)}
+.btn-ghost{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.22);color:#fff}
+.btn-ghost:hover{text-decoration:none;background:rgba(255,255,255,.15)}
+.hero-meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px;list-style:none}
+.hero-meta li{font-size:12.5px;color:rgba(226,238,255,.76);display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.13);padding:5px 11px;border-radius:8px}
+.hero-meta li::before{content:"";width:5px;height:5px;border-radius:50%;background:#ffb25e}
+
+/* 流程总览 */
+.shell{max-width:1240px;margin:0 auto;padding:0 28px 60px}
+.flow{position:relative;margin-top:-64px;background:rgba(255,255,255,.96);border:1px solid rgba(255,255,255,.9);border-radius:20px;box-shadow:0 24px 60px rgba(8,23,51,.16),0 2px 10px rgba(8,23,51,.06);padding:22px 24px 20px;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);z-index:5}
+.flow-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+.flow-title{font-size:13px;font-weight:700;letter-spacing:.06em;color:var(--muted);text-transform:uppercase}
+.flow-hint{font-size:12.5px;color:var(--muted)}
+.flow-track{position:relative;display:flex;align-items:flex-start;justify-content:space-between;gap:4px;overflow-x:auto;padding:2px 2px 4px;scrollbar-width:thin}
+.flow-track::before{content:"";position:absolute;left:calc(100% / 14);right:calc(100% / 14);top:17px;height:2px;background:linear-gradient(90deg,#ffd8b8,#bfdbfe,#c7d2fe);opacity:.85}
+.flow-item{position:relative;z-index:1;flex:1 1 0;min-width:104px;display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;color:var(--ink);padding:0 2px}
+.flow-item:hover{text-decoration:none}
+.flow-item:hover .flow-num{transform:translateY(-2px);box-shadow:0 10px 20px rgba(243,128,32,.28)}
+.flow-num{width:36px;height:36px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:800;color:#fff;background:linear-gradient(135deg,#f38020,#f59e0b);border:4px solid #fff;box-shadow:0 6px 14px rgba(243,128,32,.2);transition:.2s}
+.flow-item:nth-child(2) .flow-num{background:linear-gradient(135deg,#fb923c,#f97316)}
+.flow-item:nth-child(3) .flow-num{background:linear-gradient(135deg,#f59e0b,#eab308)}
+.flow-item:nth-child(4) .flow-num{background:linear-gradient(135deg,#3b82f6,#6366f1)}
+.flow-item:nth-child(5) .flow-num{background:linear-gradient(135deg,#6366f1,#8b5cf6)}
+.flow-item:nth-child(6) .flow-num{background:linear-gradient(135deg,#0ea5e9,#2563eb)}
+.flow-item:nth-child(7) .flow-num{background:linear-gradient(135deg,#10b981,#059669)}
+.flow-label{font-size:13px;font-weight:650;line-height:1.35;color:var(--ink-2)}
+.flow-sub{font-size:11.5px;color:var(--muted);line-height:1.35;margin-top:-4px}
+
+/* 顶部重要提示 */
+.top-alert{margin-top:24px;display:flex;align-items:flex-start;gap:14px;padding:16px 20px 16px 18px;border-radius:16px;border:1.5px solid #f4b75f;border-left:6px solid #f38020;background:linear-gradient(135deg,#fffaf0 0%,#fff1d8 100%);box-shadow:0 12px 30px rgba(243,128,32,.14);position:relative;z-index:4}
+.top-alert-ico{flex:0 0 34px;height:34px;border-radius:11px;background:linear-gradient(135deg,#f38020,#e8590c);color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 14px rgba(243,128,32,.26);margin-top:1px}
+.top-alert-ico svg{width:19px;height:19px;display:block}
+.top-alert-title{font-size:15px;font-weight:750;color:#7c2d12;line-height:1.55;letter-spacing:.01em;margin-bottom:3px}
+.top-alert p{font-size:13.5px;line-height:1.8;color:#6b3f10}
+.top-alert p b{color:#9a3412;font-weight:750}
+.top-alert + .layout{margin-top:22px}
+
+/* 主体布局 */
+.layout{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;align-items:start;margin-top:36px}
+.toc{position:sticky;top:22px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 12px 12px;box-shadow:0 8px 26px rgba(15,23,42,.045);max-height:calc(100vh - 44px);overflow:auto}
+.toc-title{font-size:11.5px;font-weight:800;letter-spacing:.12em;color:var(--muted);padding:2px 12px 10px;text-transform:uppercase}
+.toc a{display:flex;align-items:center;gap:9px;padding:8px 11px;border-radius:9px;color:var(--ink-2);font-size:13px;line-height:1.4;border-left:2px solid transparent;transition:.18s}
+.toc a:hover{background:#f4f7fc;color:var(--ink);text-decoration:none}
+.toc a.active{background:var(--orange-soft);color:var(--orange-2);font-weight:650;border-left-color:var(--orange)}
+.toc a b{flex:0 0 18px;height:18px;border-radius:6px;background:#eef2f8;color:var(--muted);font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+.toc a.active b{background:#ffe1c7;color:var(--orange-2)}
+.toc .toc-faq{margin-top:8px;padding-top:10px;border-top:1px dashed var(--line);border-radius:0}
+.toc-btn{margin:10px 4px 2px;display:flex;align-items:center;justify-content:center;gap:6px;background:#f6f8fc;border:1px solid var(--line);border-radius:9px;padding:8px 10px;font-size:12px;color:var(--muted)}
+.toc-btn:hover{text-decoration:none;border-color:#cbd5e1;color:var(--ink)}
+
+.article{min-width:0;display:flex;flex-direction:column;gap:22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+.preflight{padding:24px 28px}
+.preflight h2{font-size:18px;letter-spacing:-.01em;margin-bottom:6px}
+.preflight .sub{font-size:13.5px;color:var(--muted);margin-bottom:16px}
+.prep-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.prep{display:flex;align-items:flex-start;gap:10px;background:#f8fafd;border:1px solid #edf1f7;border-radius:12px;padding:12px 13px}
+.prep-ico{flex:0 0 30px;height:30px;border-radius:9px;background:#fff;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:15px}
+.prep b{display:block;font-size:13px;margin-bottom:2px}
+.prep span{display:block;font-size:12px;color:var(--muted);line-height:1.55}
+
+.callout{display:flex;gap:11px;align-items:flex-start;border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.75;margin-top:16px;border:1px solid transparent}
+.callout .tag{flex:0 0 auto;font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:6px;letter-spacing:.03em;margin-top:1px}
+.callout p{flex:1;min-width:0}
+.callout.tip{background:var(--green-soft);border-color:#d3f0dc;color:#27523a}
+.callout.tip .tag{background:#dcfce7;color:#166534}
+.callout.info{background:var(--blue-soft);border-color:#dbeafe;color:#27406b}
+.callout.info .tag{background:#dbeafe;color:#1d4ed8}
+.callout.warn{background:var(--amber-soft);border-color:#fde8b8;color:#6b4a12}
+.callout.warn .tag{background:#fdecc8;color:#92400e}
+
+/* 步骤卡片 */
+.step{padding:28px 32px 30px;scroll-margin-top:22px;position:relative;overflow:hidden}
+.step::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#f38020 0%,#fbbf24 32%,transparent 86%);opacity:.9}
+.step-head{display:flex;align-items:center;gap:15px;margin-bottom:12px}
+.step-num{flex:0 0 50px;height:50px;border-radius:15px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#0f254d,#1d4ed8);color:#fff;font-size:17px;font-weight:800;box-shadow:0 8px 18px rgba(29,78,216,.22);letter-spacing:.02em}
+.step-kicker{font-size:11.5px;font-weight:750;letter-spacing:.13em;color:var(--orange-2);text-transform:uppercase;line-height:1.4}
+.step h2{font-size:22px;line-height:1.35;letter-spacing:-.015em;margin-top:2px}
+.step-lead{font-size:14px;color:var(--ink-2);line-height:1.85;margin-bottom:14px}
+.step-list{list-style:none;display:flex;flex-direction:column;gap:10px;margin:0 0 18px;counter-reset:step}
+.step-list > li{position:relative;padding-left:28px;font-size:14px;line-height:1.82;color:var(--ink-2);counter-increment:step}
+.step-list > li::before{content:counter(step);position:absolute;left:0;top:4px;width:19px;height:19px;border-radius:50%;background:#eef3fb;color:#31558f;font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;line-height:1}
+.step-list li b{color:var(--ink);font-weight:650}
+.sub-list{list-style:none;margin:7px 0 2px;padding:10px 13px;background:#f8fafd;border:1px solid #eaf0f7;border-radius:10px;display:flex;flex-direction:column;gap:7px}
+.sub-list li{padding-left:0;font-size:13px;line-height:1.78;color:var(--ink-2)}
+.sub-list li::before{display:none}
+.sub-list .li-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--orange);margin-right:8px;vertical-align:middle;position:relative;top:-1px}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:.92em}
+code{background:#f1f5fb;color:#1e3a8a;border:1px solid #e2e8f0;border-radius:5px;padding:1px 6px;white-space:normal;word-break:break-word}
+.perms{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin:10px 0 16px}
+.perm{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:9px 11px;font-size:12.5px;font-weight:600;color:var(--ink-2)}
+.perm i{flex:0 0 18px;height:18px;border-radius:6px;background:#fff4e8;color:#c2410c;display:inline-flex;align-items:center;justify-content:center;font-style:normal;font-size:11px;font-weight:800}
+.perm small{display:block;font-weight:500;font-size:11px;color:var(--muted);line-height:1.4}
+
+/* 截图 */
+.shots{display:flex;flex-direction:column;gap:18px;margin-top:16px}
+figure.shot{margin:0;border-radius:14px;background:#fff;border:1px solid var(--line);overflow:hidden;box-shadow:0 8px 24px rgba(15,23,42,.055)}
+figure.shot.narrow{max-width:440px;margin-left:auto;margin-right:auto}
+figure.shot.medium{max-width:760px;margin-left:auto;margin-right:auto}
+figure.shot.wide-s{max-width:900px;margin-left:auto;margin-right:auto}
+.shot-btn{display:block;position:relative;width:100%;border:0;background:#fff;padding:0;cursor:zoom-in;text-align:left;line-height:0}
+.shot-btn:focus-visible{outline:3px solid rgba(37,99,235,.45);outline-offset:-3px}
+.shot-btn img{display:block;width:100%;height:auto;background:#fff}
+.shot-btn::after{content:"点击放大";position:absolute;right:12px;bottom:12px;font-size:11.5px;font-weight:600;color:#fff;background:rgba(15,23,42,.68);padding:4px 10px;border-radius:999px;opacity:0;transform:translateY(4px);transition:.18s;pointer-events:none;line-height:1.5;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.shot-btn:hover::after,.shot-btn:focus-visible::after{opacity:1;transform:none}
+.shot-btn:hover img{filter:brightness(.985)}
+figure.shot figcaption{display:flex;align-items:flex-start;gap:9px;padding:11px 14px;font-size:12.5px;line-height:1.65;color:var(--muted);background:#fbfcfe;border-top:1px solid #eef2f7;text-align:left}
+figure.shot figcaption .fig-no{flex:0 0 auto;font-size:11px;font-weight:750;color:var(--orange-2);background:var(--orange-soft);border:1px solid #ffe1c8;border-radius:6px;padding:1px 7px;margin-top:1px;white-space:nowrap}
+figure.shot figcaption b{color:var(--ink-2);font-weight:650}
+
+/* FAQ */
+.faq{padding:28px 32px;scroll-margin-top:22px}
+.faq h2{font-size:21px;letter-spacing:-.015em;margin-bottom:6px}
+.faq-sub{font-size:13.5px;color:var(--muted);margin-bottom:18px}
+.faq-list{display:flex;flex-direction:column;gap:11px}
+.faq-item{border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:#fbfcfe}
+.faq-q{display:flex;gap:9px;align-items:flex-start;font-size:14px;font-weight:650;color:var(--ink);line-height:1.6}
+.faq-q .q{flex:0 0 auto;width:20px;height:20px;border-radius:7px;background:#e9eefb;color:#31558f;font-size:11px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;margin-top:2px}
+.faq-a{margin:7px 0 0 29px;font-size:13px;line-height:1.8;color:var(--ink-2)}
+.checklist{list-style:none;display:flex;flex-direction:column;gap:7px;margin-top:12px}
+.checklist li{position:relative;padding-left:21px;font-size:13px;line-height:1.75;color:var(--ink-2)}
+.checklist li::before{content:"";position:absolute;left:2px;top:8px;width:8px;height:5px;border-left:2px solid #10b981;border-bottom:2px solid #10b981;transform:rotate(-45deg)}
+
+/* 页脚 */
+.foot{max-width:1240px;margin:0 auto;padding:6px 28px 44px;display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap;color:var(--muted);font-size:12.5px;line-height:1.8}
+.foot a{color:var(--ink-2);font-weight:600}
+.foot .foot-note{max-width:720px}
+
+/* 灯箱 */
+body.lb-open{overflow:hidden}
+.lightbox{position:fixed;inset:0;z-index:2000;background:rgba(4,10,22,.9);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);display:flex;align-items:center;justify-content:center;padding:54px 64px 66px}
+.lightbox[hidden]{display:none!important}
+.lb-figure{max-width:min(1700px,96vw);max-height:calc(100vh - 130px);display:flex;flex-direction:column;align-items:center;gap:11px}
+.lb-figure img{display:block;max-width:100%;max-height:calc(100vh - 164px);width:auto;height:auto;border-radius:10px;background:#fff;box-shadow:0 28px 80px rgba(0,0,0,.5)}
+.lb-cap{display:block;color:rgba(235,243,255,.9);font-size:13px;line-height:1.65;text-align:center;max-width:900px;padding:0 8px;margin:0;background:transparent;border:0}
+.lb-count{position:absolute;top:18px;left:50%;transform:translateX(-50%);font-size:12px;font-weight:650;letter-spacing:.06em;color:rgba(255,255,255,.7);background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:4px 12px}
+.lb-btn{position:absolute;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.09);color:#fff;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:.18s;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.lb-btn:hover{background:rgba(255,255,255,.2)}
+.lb-close{top:14px;right:16px;width:38px;height:38px;border-radius:50%;font-size:22px;line-height:1}
+.lb-prev,.lb-next{top:50%;transform:translateY(-50%);width:42px;height:56px;border-radius:12px;font-size:26px;line-height:1}
+.lb-prev{left:14px}
+.lb-next{right:14px}
+.lb-btn:focus-visible{outline:2px solid #ffb25e;outline-offset:2px}
+.lb-btn[disabled]{opacity:.28;cursor:default}
+.lb-btn[disabled]:hover{background:rgba(255,255,255,.09)}
+
+/* 响应式 */
+@media(max-width:1040px){
+  .layout{grid-template-columns:210px minmax(0,1fr);gap:20px}
+  .step{padding:24px 24px 26px}
+  .prep-grid{grid-template-columns:1fr}
+  .perms{grid-template-columns:1fr}
+}
+@media(max-width:860px){
+  .topbar{padding:16px 18px 0}
+  .crumb{display:none}
+  .hero-inner{padding:42px 18px 94px}
+  .hero-cloud{width:300px;right:-50px;top:80px;opacity:.08}
+  .shell{padding:0 16px 42px}
+  .flow{margin-top:-54px;padding:16px 14px 14px;border-radius:16px}
+  .flow-head{flex-direction:column;align-items:flex-start;gap:3px;margin-bottom:12px}
+  .flow-track{justify-content:flex-start;gap:14px}
+  .flow-item{flex:0 0 92px;min-width:92px}
+  .flow-track::before{display:none}
+  .top-alert{margin-top:16px;padding:14px 14px;gap:11px;border-radius:14px}
+  .top-alert-ico{flex-basis:30px;height:30px;border-radius:9px}
+  .top-alert-title{font-size:14px}
+  .top-alert p{font-size:12.5px;line-height:1.75}
+  .layout{grid-template-columns:1fr;margin-top:22px}
+  .top-alert + .layout{margin-top:16px}
+  .toc{position:relative;top:0;max-height:none;padding:12px 10px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+  .toc-title{flex:0 0 100%;padding:0 5px 4px}
+  .toc a{padding:6px 9px;border-left:0;border:1px solid transparent;background:#f8fafc;font-size:12px}
+  .toc a.active{border-color:#ffd6b3}
+  .toc .toc-faq{margin-top:0;padding-top:0;border-top:0}
+  .toc-btn{margin:0;flex:0 0 auto;padding:6px 10px}
+  .step{padding:22px 18px 22px}
+  .step-head{align-items:flex-start;gap:12px}
+  .step-num{flex-basis:42px;height:42px;border-radius:12px;font-size:15px}
+  .step h2{font-size:19px}
+  .faq{padding:22px 18px}
+  .preflight{padding:20px 18px}
+  .lightbox{padding:52px 10px 62px}
+  .lb-prev,.lb-next{width:36px;height:48px;font-size:22px}
+  .lb-prev{left:5px}.lb-next{right:5px}
+  .lb-close{top:10px;right:10px}
+  .lb-cap{font-size:12px}
+  .foot{padding:4px 18px 32px;flex-direction:column;gap:8px}
+}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *{transition:none!important;animation:none!important}
+}
+@media print{
+  body{background:#fff}
+  body::before,body::after,.progress,.hero-actions,.toc,.top-actions,.flow-hint,.lb-btn,.lightbox{display:none!important}
+  .hero{background:#0d254f!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .shell,.layout{padding:0;max-width:none}
+  .layout{display:block}
+  .card,.step,.flow{box-shadow:none;break-inside:avoid-page}
+  .step{page-break-inside:avoid}
+  figure.shot{break-inside:avoid}
+}
+</style>
+</head>
+<body>
+<div class="progress" aria-hidden="true"><i id="readProgress"></i></div>
+
+<header class="hero">
+  <svg class="hero-cloud" viewBox="0 0 520 280" fill="none" aria-hidden="true">
+    <path d="M142 225h247c46 0 83-35 83-79 0-41-32-75-74-79-13-38-49-65-92-65-45 0-84 31-95 73-44 2-79 37-79 80 0 39 28 70 60 70Z" fill="#fff"/>
+    <path d="M120 256h300" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 14" opacity=".7"/>
+  </svg>
+  <div class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark">小</span>
+      <span>小布的网络设置</span>
+    </a>
+    <span class="crumb">使用指南 / IPv4 公网穿透 / Cloudflare 接入</span>
+    <div class="top-actions">
+      <a class="top-link" href="/">返回应用</a>
+    </div>
+  </div>
+  <div class="hero-inner">
+    <span class="eyebrow"><span class="dot"></span>CLOUDFLARE 接入教程</span>
+    <h1>从注册到 API 令牌<span>一次完成 Cloudflare 接入</span></h1>
+    <p class="lead">按顺序完成账号注册、邮箱验证、域名托管和 API 令牌创建，再把区域 ID 与 API 令牌回填到应用。只需配置一次，之后在应用内添加或修改映射规则即可。</p>
+    <div class="hero-actions">
+      <a class="btn-primary" href="https://dash.cloudflare.com/sign-up" target="_blank" rel="noopener noreferrer">打开 Cloudflare 注册页 <span aria-hidden="true">↗</span></a>
+      <a class="btn-ghost" href="#step-1">从第一步开始 ↓</a>
+    </div>
+    <ul class="hero-meta">
+      <li>约 10 分钟</li>
+      <li>免费套餐即可</li>
+      <li>仅需配置一次</li>
+    </ul>
+  </div>
+</header>
+
+<div class="shell">
+  <nav class="flow" aria-label="配置流程总览">
+    <div class="flow-head">
+      <span class="flow-title">配置流程总览</span>
+      <span class="flow-hint">点击任一步骤可快速跳转</span>
+    </div>
+    <div class="flow-track">
+      <a class="flow-item" href="#step-1"><span class="flow-num">1</span><span class="flow-label">注册账号</span><span class="flow-sub">邮箱 + 密码</span></a>
+      <a class="flow-item" href="#step-2"><span class="flow-num">2</span><span class="flow-label">验证邮箱</span><span class="flow-sub">点击邮件链接</span></a>
+      <a class="flow-item" href="#step-3"><span class="flow-num">3</span><span class="flow-label">添加域名</span><span class="flow-sub">选择免费计划</span></a>
+      <a class="flow-item" href="#step-4"><span class="flow-num">4</span><span class="flow-label">修改 NS</span><span class="flow-sub">域名注册商</span></a>
+      <a class="flow-item" href="#step-5"><span class="flow-num">5</span><span class="flow-label">等待生效</span><span class="flow-sub">检查名称服务器</span></a>
+      <a class="flow-item" href="#step-6"><span class="flow-num">6</span><span class="flow-label">创建令牌</span><span class="flow-sub">区域 ID + Token</span></a>
+      <a class="flow-item" href="#step-7"><span class="flow-num">7</span><span class="flow-label">回填应用</span><span class="flow-sub">验证并保存</span></a>
+    </div>
+  </nav>
+
+  <aside class="top-alert" role="note" aria-label="重要提示">
+    <div class="top-alert-ico" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M12 3.4 2.8 19.3a1 1 0 0 0 .87 1.5h16.66a1 1 0 0 0 .87-1.5L12 3.4Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 9.2v4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.1" r="1.05" fill="currentColor"/></svg>
+    </div>
+    <div>
+      <div class="top-alert-title">重要提示：域名托管后，解析与 DDNS 只能在 Cloudflare 操作</div>
+      <p>域名托管到 Cloudflare 之后，对域名的解析、DDNS 操作<b>只能在 Cloudflare 里进行</b>；原注册商（如阿里云）的 <b>DDNS 令牌和解析记录会失效</b>。</p>
+    </div>
+  </aside>
+
+  <div class="layout">
+    <aside class="toc" aria-label="教程目录">
+      <div class="toc-title">教程目录</div>
+      <a href="#step-1"><b>1</b>注册 Cloudflare 账号</a>
+      <a href="#step-2"><b>2</b>切换中文并验证邮箱</a>
+      <a href="#step-3"><b>3</b>添加域名与免费计划</a>
+      <a href="#step-4"><b>4</b>修改域名服务器 NS</a>
+      <a href="#step-5"><b>5</b>等待 Cloudflare 生效</a>
+      <a href="#step-6"><b>6</b>获取区域 ID 与 API 令牌</a>
+      <a href="#step-7"><b>7</b>回填到应用</a>
+      <a class="toc-faq" href="#faq"><b>?</b>常见问题与注意事项</a>
+      <a class="toc-btn" href="#top" onclick="window.scrollTo({top:0,behavior:'smooth'});return false;">↑ 回到顶部</a>
+    </aside>
+
+    <main class="article">
+      <section class="card preflight" aria-labelledby="prep-title">
+        <h2 id="prep-title">开始前准备</h2>
+        <p class="sub">整个过程在 Cloudflare 官网、域名注册商后台和「小布的网络设置」应用内完成，不需要改动路由器其他配置。</p>
+        <div class="prep-grid">
+          <div class="prep">
+            <div class="prep-ico" aria-hidden="true">✉</div>
+            <div><b>可收信的邮箱</b><span>用于注册 Cloudflare 并接收验证邮件</span></div>
+          </div>
+          <div class="prep">
+            <div class="prep-ico" aria-hidden="true">◎</div>
+            <div><b>已注册的主域名</b><span>例如在阿里云、腾讯云等注册商购买的域名</span></div>
+          </div>
+          <div class="prep">
+            <div class="prep-ico" aria-hidden="true">⌘</div>
+            <div><b>注册商管理账号</b><span>能登录注册商后台修改 DNS 服务器</span></div>
+          </div>
+        </div>
+        <div class="callout info">
+          <span class="tag">关于截图</span>
+          <p>为保护隐私，本教程截图中的邮箱、私人域名、账号、区域 ID、账户 ID 和 API 令牌均已做打码处理。实际操作时请以你自己页面显示的内容为准。</p>
+        </div>
+      </section>
+
+      <!-- 步骤 1 -->
+      <section class="card step" id="step-1" aria-labelledby="h-step-1">
+        <div class="step-head">
+          <div class="step-num" aria-hidden="true">01</div>
+          <div>
+            <div class="step-kicker">第一步 · 注册账号</div>
+            <h2 id="h-step-1">注册 Cloudflare 账号</h2>
+          </div>
+        </div>
+        <p class="step-lead">如果你还没有 Cloudflare 账号，先完成注册。已有账号可以直接登录，然后从第三步「添加域名」开始。</p>
+        <ol class="step-list">
+          <li>打开 Cloudflare 注册页：<a href="https://dash.cloudflare.com/sign-up" target="_blank" rel="noopener noreferrer">https://dash.cloudflare.com/sign-up</a>。也可以点击页面顶部的「打开 Cloudflare 注册页」按钮。</li>
+          <li>输入<b>常用邮箱</b>和<b>密码</b>，也可以使用 Google、Apple 或 GitHub 账号快捷注册。</li>
+          <li>勾选「告诉我们您是人类」并完成人机验证，然后点击蓝色的<b>「注册」</b>按钮（图 1）。</li>
+          <li>注册成功后会自动登录并跳转到 Cloudflare 控制台首页（图 2）。如果界面是英文，可以先切换为简体中文（下一步）。</li>
+        </ol>
+        <div class="shots">
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 1 · 注册页：填写邮箱和密码，完成人机验证后点击「注册」。" aria-label="放大查看图 1：注册页面">
+              <img src="tutorial/cf-01.webp" width="1920" height="920" alt="Cloudflare 注册页面，包含邮箱、密码输入框和人机验证区域" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 1</span><span>在注册页填写邮箱和密码，完成人机验证后点击「注册」。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 2 · 注册完成后自动进入 Cloudflare 控制台首页。" aria-label="放大查看图 2：Cloudflare 控制台首页">
+              <img src="tutorial/cf-02.webp" width="1920" height="920" alt="注册完成后自动进入 Cloudflare 控制台首页" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 2</span><span>注册完成后会自动进入 Cloudflare 控制台首页。</span></figcaption>
+          </figure>
+        </div>
+        <div class="callout tip">
+          <span class="tag">提示</span>
+          <p>请记住注册时使用的邮箱和密码，下一步的验证邮件会发送到这个邮箱。</p>
+        </div>
+      </section>
+
+      <!-- 步骤 2 -->
+      <section class="card step" id="step-2" aria-labelledby="h-step-2">
+        <div class="step-head">
+          <div class="step-num" aria-hidden="true">02</div>
+          <div>
+            <div class="step-kicker">第二步 · 语言与邮箱</div>
+            <h2 id="h-step-2">切换简体中文并验证邮箱</h2>
+          </div>
+        </div>
+        <p class="step-lead">把控制台切换成简体中文，再完成邮箱验证。验证通过后，Cloudflare 的完整功能才会解锁。</p>
+        <ol class="step-list">
+          <li>点击页面右上角的<b>头像</b>打开用户菜单，依次选择 <b>Language</b>（语言） → <b>简体中文</b>（图 3）。</li>
+          <li>页面顶部会显示蓝色提醒条，提示你验证电子邮件地址；进入验证页面后，Cloudflare 会向注册邮箱发送一封验证邮件（图 4）。</li>
+          <li>登录你的邮箱，打开来自 Cloudflare 的邮件，点击邮件中的橙色按钮<b>「验证您的电子邮件」</b>。页面会跳转到 Cloudflare 完成验证（图 5）。</li>
+        </ol>
+        <div class="shots">
+          <figure class="shot narrow">
+            <button type="button" class="shot-btn" data-caption="图 3 · 右上角头像 → Language（语言） → 选择「简体中文」。" aria-label="放大查看图 3：切换简体中文">
+              <img src="tutorial/cf-03.webp" width="529" height="538" alt="Cloudflare 右上角菜单中 Language 子菜单选择简体中文" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 3</span><span>右上角头像 → <b>Language</b> → 选择「简体中文」。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 4 · 验证账户页面：按提示前往邮箱点击验证链接。" aria-label="放大查看图 4：验证账户页面">
+              <img src="tutorial/cf-04.webp" width="1920" height="920" alt="Cloudflare 验证您的账户页面，提示前往邮箱点击验证链接" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 4</span><span>验证账户页面：按提示前往邮箱点击验证链接。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 5 · Cloudflare 验证邮件：点击「验证您的电子邮件」。" aria-label="放大查看图 5：邮箱验证邮件">
+              <img src="tutorial/cf-05.webp" width="1920" height="920" alt="QQ 邮箱中的 Cloudflare 验证邮件，包含橙色的验证电子邮件按钮" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 5</span><span>在收件箱打开 Cloudflare 邮件，点击<b>「验证您的电子邮件」</b>。</span></figcaption>
+          </figure>
+        </div>
+        <div class="callout tip">
+          <span class="tag">提示</span>
+          <p>如果没有收到验证邮件，请检查垃圾邮件，或在验证页面点击「重新发送电子邮件」。</p>
+        </div>
+      </section>
+
+      <!-- 步骤 3 -->
+      <section class="card step" id="step-3" aria-labelledby="h-step-3">
+        <div class="step-head">
+          <div class="step-num" aria-hidden="true">03</div>
+          <div>
+            <div class="step-kicker">第三步 · 添加域名</div>
+            <h2 id="h-step-3">添加主域名并选择免费计划</h2>
+          </div>
+        </div>
+        <p class="step-lead">把已经在其他注册商购买的域名接入 Cloudflare。个人使用选择免费（Free）计划即可。</p>
+        <ol class="step-list">
+          <li>登录 Cloudflare 控制台，在左侧菜单点击<b>「域名」→「概览」</b>（图 6），然后点击右上角的蓝色<b>「添加域名」</b>按钮。如果你的账号下还没有域名，页面中间也会有「添加域名」按钮。</li>
+          <li>在「连接您的域名」页面输入你在注册商处购买的<b>主域名</b>（例如 <code>example.com</code>），不要带 <code>www</code>、<code>http://</code> 或路径，然后点击<b>「继续」</b>（图 7）。</li>
+          <li>选择计划时，选择<b>「免费 / Free / US$0」</b>即可，然后点击<b>「选择计划」</b>（图 8）。</li>
+          <li>进入 DNS 记录确认页面，Cloudflare 会列出扫描到的记录并给出提示。核对信息后，向下滚动到页面底部，点击<b>「继续前往激活」</b>（图 9、图 10）。</li>
+        </ol>
+        <div class="shots">
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 6 · 左侧「域名 → 概览」，点击右上角「添加域名」。" aria-label="放大查看图 6：添加域名入口">
+              <img src="tutorial/cf-06.webp" width="1920" height="920" alt="Cloudflare 域名概览页面，红框标出添加域名按钮" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 6</span><span>左侧「域名 → 概览」，点击右上角<b>「添加域名」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 7 · 在域名输入框填入主域名（如 example.com），点击「继续」。" aria-label="放大查看图 7：输入主域名">
+              <img src="tutorial/cf-07.webp" width="1920" height="920" alt="连接您的域名页面，红框标出域名输入框" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 7</span><span>在域名输入框填入主域名（如 <code>example.com</code>），点击<b>「继续」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 8 · 选择「免费（US$0）」计划。" aria-label="放大查看图 8：选择免费计划">
+              <img src="tutorial/cf-08.webp" width="1920" height="920" alt="计划选择页面，红框标出免费 US$0 计划" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 8</span><span>选择<b>「免费（US$0）」</b>计划即可。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 9 · 查看 DNS 记录提示，确认无误后向下滚动。" aria-label="放大查看图 9：查看 DNS 记录">
+              <img src="tutorial/cf-09.webp" width="1920" height="920" alt="查看您的 DNS 记录页面顶部，显示扫描提示和记录建议" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 9</span><span>查看 DNS 记录提示，确认无误后向下滚动。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 10 · 页面底部点击「继续前往激活」。" aria-label="放大查看图 10：继续前往激活">
+              <img src="tutorial/cf-10.webp" width="1920" height="920" alt="DNS 记录页面底部，显示继续前往激活按钮" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 10</span><span>页面底部点击<b>「继续前往激活」</b>。</span></figcaption>
+          </figure>
+        </div>
+        <div class="callout warn">
+          <span class="tag">注意</span>
+          <p>如果你还没有域名，需要先在阿里云、腾讯云等域名注册商处购买。Cloudflare 的免费套餐只提供 DNS、SSL 等托管与安全能力，不包含域名注册费用。</p>
+        </div>
+      </section>
+
+      <!-- 步骤 4 -->
+      <section class="card step" id="step-4" aria-labelledby="h-step-4">
+        <div class="step-head">
+          <div class="step-num" aria-hidden="true">04</div>
+          <div>
+            <div class="step-kicker">第四步 · 修改 NS</div>
+            <h2 id="h-step-4">修改域名服务器（NS）</h2>
+          </div>
+        </div>
+        <p class="step-lead">把域名在注册商处的名称服务器（NS）改成 Cloudflare 分配的两个地址。这一步在域名注册商后台完成，下面以阿里云为例。</p>
+        <ol class="step-list">
+          <li>点击「继续前往激活」后，页面会弹出确认窗口，点击<b>「确认」</b>（图 11）。</li>
+          <li>随后 Cloudflare 会显示分配给这个域名的<b>两个名称服务器（NS）地址</b>，通常形如 <code>xxx.ns.cloudflare.com</code>（图 12）。记下或复制这两个地址。</li>
+          <li>登录域名注册商后台（以<b>阿里云</b>为例）：
+            <ul class="sub-list">
+              <li><span class="li-dot"></span>进入「域名与网站 / 域名列表」，点击要设置的域名，进入域名管理页。</li>
+              <li><span class="li-dot"></span>在左侧「DNS 管理」中点击<b>「DNS 修改」</b>，再点击右侧的<b>「修改DNS服务器」</b>（图 13）。</li>
+              <li><span class="li-dot"></span>在「修改为自定义DNS」中填入 Cloudflare 给你的两个 NS 地址，确认无误后点击<b>「确定」</b>（图 14）。</li>
+            </ul>
+          </li>
+          <li>回到 Cloudflare 页面，滚动到页面底部，点击<b>「我已更新名称服务器」</b>（图 15）。</li>
+        </ol>
+        <div class="shots">
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 11 · 点击「确认」以继续激活。" aria-label="放大查看图 11：确认继续激活">
+              <img src="tutorial/cf-11.webp" width="1920" height="920" alt="Cloudflare 弹窗确认以后添加记录并继续激活" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 11</span><span>点击<b>「确认」</b>以继续激活。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 12 · 获取 Cloudflare 分配的两个名称服务器地址。" aria-label="放大查看图 12：获取两个名称服务器地址">
+              <img src="tutorial/cf-12.webp" width="1920" height="920" alt="Cloudflare 页面显示两个名称服务器地址及旧 NS 删除说明" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 12</span><span>获取 Cloudflare 分配的两个名称服务器（NS）地址；图中地址已打码，请复制你页面实际显示的两个地址。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 13 · 阿里云域名管理 → 左侧「DNS 修改」→「修改DNS服务器」。" aria-label="放大查看图 13：阿里云 DNS 修改入口">
+              <img src="tutorial/cf-13.webp" width="1920" height="920" alt="阿里云域名管理后台 DNS 修改页面，显示当前 DNS 服务器" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 13</span><span>阿里云域名管理 → 左侧<b>「DNS 修改」</b> → 点击<b>「修改DNS服务器」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 14 · 将两个 Cloudflare NS 地址填入「修改为自定义DNS」，点击「确定」。" aria-label="放大查看图 14：填写自定义 DNS">
+              <img src="tutorial/cf-14.webp" width="1920" height="920" alt="阿里云修改为自定义 DNS 页面，两个输入框中填写名称服务器地址" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 14</span><span>将两个 Cloudflare NS 地址填入「修改为自定义DNS」，点击<b>「确定」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 15 · 回到 Cloudflare，点击「我已更新名称服务器」。" aria-label="放大查看图 15：我已更新名称服务器">
+              <img src="tutorial/cf-15.webp" width="1920" height="920" alt="Cloudflare 名称服务器页面底部，红框标出我已更新名称服务器按钮" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 15</span><span>回到 Cloudflare，点击<b>「我已更新名称服务器」</b>。</span></figcaption>
+          </figure>
+        </div>
+        <div class="callout tip">
+          <span class="tag">提示</span>
+          <p>不同注册商的菜单名称可能略有差异，找「DNS 服务器」「修改 DNS」「自定义 DNS」这类入口即可。名称服务器地址一般在填写 2 个，不要带 <code>http://</code>，也不要带末尾的点。若页面还有旧的名称服务器地址，按提示替换或删除。</p>
+        </div>
+      </section>
+
+      <!-- 步骤 5 -->
+      <section class="card step" id="step-5" aria-labelledby="h-step-5">
+        <div class="step-head">
+          <div class="step-num" aria-hidden="true">05</div>
+          <div>
+            <div class="step-kicker">第五步 · 等待生效</div>
+            <h2 id="h-step-5">等待 Cloudflare 生效</h2>
+          </div>
+        </div>
+        <p class="step-lead">修改 NS 后需要等待全球 DNS 生效。这段时间取决于域名注册商，通常 1 分钟左右即可，也可能需要 1–2 小时甚至最长 24 小时，请耐心等待。</p>
+        <ol class="step-list">
+          <li>Cloudflare 会定期检查 NS 是否生效，也可以点击<b>「立即检查名称服务器」</b>手动刷新检查（图 16）。</li>
+          <li>如果还没生效，可以稍等一会儿再点一次；不需要反复修改注册商设置。</li>
+          <li>当页面出现<b>「您的域现在受 Cloudflare 保护」</b>时，说明域名已成功托管到 Cloudflare，可以继续下一步（图 17）。</li>
+        </ol>
+        <div class="shots">
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 16 · 等待传播期间可点击「立即检查名称服务器」。" aria-label="放大查看图 16：立即检查名称服务器">
+              <img src="tutorial/cf-16.webp" width="1920" height="920" alt="Cloudflare 等待注册机构传播新的名称服务器页面，红框标出立即检查名称服务器按钮" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 16</span><span>等待传播期间可点击<b>「立即检查名称服务器」</b>刷新状态。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 17 · 出现「您的域现在受 Cloudflare 保护」即生效成功。" aria-label="放大查看图 17：域名生效成功">
+              <img src="tutorial/cf-17.webp" width="1920" height="920" alt="Cloudflare 域名概述页，红框标出您的域现在受 Cloudflare 保护" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 17</span><span>出现<b>「您的域现在受 Cloudflare 保护」</b>即生效成功。</span></figcaption>
+          </figure>
+        </div>
+        <div class="callout warn">
+          <span class="tag">注意</span>
+          <p>如果等待很久仍未生效，先检查注册商后台的 NS 地址是否填完整、是否填成了两个 Cloudflare 地址，以及修改是否已保存成功。确认无误后继续等待即可。</p>
+        </div>
+      </section>
+
+      <!-- 步骤 6 -->
+      <section class="card step" id="step-6" aria-labelledby="h-step-6">
+        <div class="step-head">
+          <div class="step-num" aria-hidden="true">06</div>
+          <div>
+            <div class="step-kicker">第六步 · API 令牌</div>
+            <h2 id="h-step-6">复制区域 ID 并创建 API 令牌</h2>
+          </div>
+        </div>
+        <p class="step-lead">域名生效后，创建一把权限受控的 API 令牌，并复制域名对应的区域 ID（Zone ID）。这两个值将回填到应用里。</p>
+        <ol class="step-list">
+          <li>在域名概览页向下滚动到最下面，在右下角的 API 区域（图 18）：
+            <ul class="sub-list">
+              <li><span class="li-dot"></span>点击「区域 ID」右侧的复制图标，保存<b>区域 ID（Zone ID）</b>备用；</li>
+              <li><span class="li-dot"></span>点击<b>「获取您的 API 令牌」</b>，进入令牌管理页面。</li>
+            </ul>
+          </li>
+          <li>进入 API 令牌页面后，点击右上角<b>「创建令牌」</b>（图 19）。</li>
+          <li>在「创建令牌」页面填写<b>令牌名称</b>（可自定义，例如「小布网络设置」），<b>令牌过期时间</b>保持「无过期时间」即可（也可以按需设置，但到期后需要重新创建并回填）。</li>
+          <li>在「策略」中点击<b>「从头开始」</b>，再点击右侧下拉，选择<b>「从 Account 策略开始」</b>（图 20）。</li>
+          <li>在权限列表中展开<b>「开发人员平台」</b>，把下面两项的<b>「读取」和「编辑」</b>都勾选上（图 21）：
+            <div class="perms">
+              <div class="perm"><i>✓</i><div>Workers 脚本<small>读取 + 编辑</small></div></div>
+              <div class="perm"><i>✓</i><div>Workers KV 存储<small>读取 + 编辑</small></div></div>
+            </div>
+          </li>
+          <li>滑动到页面底部，点击<b>「+ 添加新策略」</b>，在弹出的菜单中选择<b>「添加新 Zone 策略」</b>（图 22）。</li>
+          <li>在 Zone 策略权限列表中，把以下三项的<b>「读取」和「编辑」</b>都勾选上（图 23），然后滚动到页面最下方点击<b>「继续以显示摘要」</b>：
+            <div class="perms">
+              <div class="perm"><i>✓</i><div>Workers 路由<small>读取 + 编辑</small></div></div>
+              <div class="perm"><i>✓</i><div>区域<small>读取 + 编辑</small></div></div>
+              <div class="perm"><i>✓</i><div>DNS<small>读取 + 编辑</small></div></div>
+            </div>
+          </li>
+          <li>在摘要页面核对权限无误后，点击<b>「创建令牌」</b>（图 24）。</li>
+          <li>创建成功后，页面会显示一串 API 令牌（图 25）。<b>请立即复制并妥善保存</b>——该令牌只显示一次，关闭页面后无法再次查看；如果丢失，只能删除后重新创建。</li>
+        </ol>
+        <div class="shots">
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 18 · 页面右下角 API 区域：复制「区域 ID」，点击「获取您的 API 令牌」。" aria-label="放大查看图 18：API 区域">
+              <img src="tutorial/cf-18.webp" width="1920" height="920" alt="Cloudflare 域名页面右下角 API 区域，红框标出区域 ID、账户 ID 与获取 API 令牌入口" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 18</span><span>页面右下角 API 区域：复制<b>「区域 ID」</b>，点击<b>「获取您的 API 令牌」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 19 · API 令牌页面，点击右上角「创建令牌」。" aria-label="放大查看图 19：创建令牌入口">
+              <img src="tutorial/cf-19.webp" width="1920" height="920" alt="Cloudflare API 令牌页面，右上角有创建令牌按钮" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 19</span><span>API 令牌页面，点击右上角<b>「创建令牌」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 20 · 先选择「从 Account 策略开始」。" aria-label="放大查看图 20：选择从 Account 策略开始">
+              <img src="tutorial/cf-20.webp" width="1188" height="830" alt="创建令牌页面，策略下拉菜单中红框标出从 Account 策略开始" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 20</span><span>先选择<b>「从 Account 策略开始」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 21 · 开发人员平台勾选「Workers 脚本」「Workers KV 存储」的读取与编辑。" aria-label="放大查看图 21：Account 权限勾选">
+              <img src="tutorial/cf-21.webp" width="1239" height="839" alt="开发人员平台权限列表，红框标出 Workers 脚本和 Workers KV 存储的读取与编辑" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 21</span><span>开发人员平台勾选<b>「Workers 脚本」「Workers KV 存储」</b>的读取与编辑。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 22 · 点击「+ 添加新策略」→「添加新 Zone 策略」。" aria-label="放大查看图 22：添加新 Zone 策略">
+              <img src="tutorial/cf-22.webp" width="1338" height="828" alt="创建令牌页面底部添加新策略菜单，红框标出添加新 Zone 策略" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 22</span><span>点击<b>「+ 添加新策略」→「添加新 Zone 策略」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 23 · 勾选「Workers 路由」「区域」「DNS」的读取与编辑。" aria-label="放大查看图 23：Zone 权限勾选">
+              <img src="tutorial/cf-23.webp" width="1146" height="854" alt="Zone 策略权限列表，红框标出 Workers 路由、区域、DNS 的读取与编辑" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 23</span><span>勾选<b>「Workers 路由」「区域」「DNS」</b>的读取与编辑。</span></figcaption>
+          </figure>
+          <figure class="shot">
+            <button type="button" class="shot-btn" data-caption="图 24 · 核对摘要无误后，点击「创建令牌」。" aria-label="放大查看图 24：令牌摘要确认">
+              <img src="tutorial/cf-24.webp" width="1225" height="841" alt="令牌摘要页面，显示权限汇总和创建令牌按钮" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 24</span><span>核对摘要无误后，点击<b>「创建令牌」</b>。</span></figcaption>
+          </figure>
+          <figure class="shot wide-s">
+            <button type="button" class="shot-btn" data-caption="图 25 · 创建成功后立即复制 API 令牌（只显示一次，注意保存）。" aria-label="放大查看图 25：API 令牌创建成功">
+              <img src="tutorial/cf-25.webp" width="1067" height="455" alt="API 令牌创建成功页面，显示令牌复制框和 curl 使用示例" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 25</span><span>创建成功后立即复制 API 令牌——<b>只显示一次，注意保存</b>，丢失无法找回。</span></figcaption>
+          </figure>
+        </div>
+        <div class="callout warn">
+          <span class="tag">注意</span>
+          <p>请复制<b>区域 ID（Zone ID）</b>，不要复制成账户 ID；两者位置不同。API 令牌相当于账号凭据，请勿发给他人或截图外传。如果怀疑泄露，可以回到 Cloudflare 删除该令牌并重新创建。</p>
+        </div>
+      </section>
+
+      <!-- 步骤 7 -->
+      <section class="card step" id="step-7" aria-labelledby="h-step-7">
+        <div class="step-head">
+          <div class="step-num" aria-hidden="true">07</div>
+          <div>
+            <div class="step-kicker">第七步 · 回填应用</div>
+            <h2 id="h-step-7">回填到「小布的网络设置」</h2>
+          </div>
+        </div>
+        <p class="step-lead">最后把区域 ID 和 API 令牌填回应用，程序会自动完成其余 Cloudflare 资源配置。</p>
+        <ol class="step-list">
+          <li>回到「小布的网络设置」应用，进入<b>「IPV4公网穿透」</b>页面，在 Cloudflare 接入卡片中打开设置弹窗（图 26）。</li>
+          <li>在「修改 Cloudflare 接入」弹窗中：
+            <ul class="sub-list">
+              <li><span class="li-dot"></span>「区域 ID」填入上一步复制的<b>域名 Zone ID</b>；</li>
+              <li><span class="li-dot"></span>「API Token」填入刚创建的<b>API 令牌</b>。</li>
+            </ul>
+          </li>
+          <li>点击<b>「验证并保存」</b>。程序会自动校验并完成其余配置，看到成功提示即配置完成（图 26）。</li>
+        </ol>
+        <div class="shots">
+          <figure class="shot medium">
+            <button type="button" class="shot-btn" data-caption="图 26 · 填入区域 ID 和 API Token，点击「验证并保存」。" aria-label="放大查看图 26：修改 Cloudflare 接入弹窗">
+              <img src="tutorial/cf-26.webp" width="726" height="296" alt="小布网络设置中的修改 Cloudflare 接入弹窗，包含区域 ID 和 API Token 输入框" loading="lazy">
+            </button>
+            <figcaption><span class="fig-no">图 26</span><span>填入区域 ID 和 API Token，点击<b>「验证并保存」</b>。</span></figcaption>
+          </figure>
+        </div>
+        <div class="callout tip">
+          <span class="tag">完成</span>
+          <p>到这里就大功告成了。Cloudflare 接入只需设置一次，以后新增、修改映射规则都可以直接在应用内完成，不需要再重复本教程的步骤。</p>
+        </div>
+      </section>
+
+      <!-- FAQ -->
+      <section class="card faq" id="faq" aria-labelledby="h-faq">
+        <h2 id="h-faq">常见问题与注意事项</h2>
+        <p class="faq-sub">配置完成后，记住下面几点即可长期使用。</p>
+        <div class="faq-list">
+          <div class="faq-item">
+            <div class="faq-q"><span class="q">Q</span><span>这些步骤以后每次添加映射规则都要重做吗？</span></div>
+            <div class="faq-a">不需要。Cloudflare 账号、域名托管、区域 ID 和 API 令牌只需配置一次。之后新增或修改公网穿透规则，直接在「小布的网络设置」应用内操作即可。</div>
+          </div>
+          <div class="faq-item">
+            <div class="faq-q"><span class="q">Q</span><span>域名过期了怎么办？</span></div>
+            <div class="faq-a">域名到期需要在购买该域名的注册商处续费。Cloudflare 提供的是 DNS 托管与安全服务，免费套餐不包含域名本身的注册和续费费用。</div>
+          </div>
+          <div class="faq-item">
+            <div class="faq-q"><span class="q">Q</span><span>以后要更换主域名怎么办？</span></div>
+            <div class="faq-a">更换域名需要重新执行本教程：把新域名托管到 Cloudflare、在注册商处修改 NS、复制新域名的区域 ID 并创建（或继续使用已有的）API 令牌，然后回到应用里重新填写并保存。已有域名继续使用时则无需改动。</div>
+          </div>
+          <div class="faq-item">
+            <div class="faq-q"><span class="q">Q</span><span>API 令牌忘记保存或丢失了怎么办？</span></div>
+            <div class="faq-a">API 令牌只在创建成功时显示一次，关闭后无法再次查看。你可以回到 Cloudflare 的「API 令牌」页面，删除旧令牌后重新创建一个权限相同的令牌，再把新令牌填入应用并保存即可。</div>
+          </div>
+          <div class="faq-item">
+            <div class="faq-q"><span class="q">Q</span><span>修改 NS 后很久都没有生效？</span></div>
+            <div class="faq-a">NS 生效通常需要 1 分钟左右，也可能需要 1–2 小时，最长可达 24 小时，主要取决于注册商。可以在 Cloudflare 页面反复点击「立即检查名称服务器」。若超过 24 小时仍未生效，先核对注册商处是否保存了两个正确的 Cloudflare NS 地址、是否误填了默认 DNS 或漏填。</div>
+          </div>
+          <div class="faq-item">
+            <div class="faq-q"><span class="q">Q</span><span>区域 ID 和账户 ID 有什么区别？</span></div>
+            <div class="faq-a">区域 ID（Zone ID）属于某一个具体域名，在域名概览页右下角的 API 卡片中；账户 ID 属于整个 Cloudflare 账户。应用里需要填写的是<b>区域 ID</b>，不要复制成账户 ID。</div>
+          </div>
+        </div>
+        <div class="callout info">
+          <span class="tag">隐私说明</span>
+          <p>本教程中的截图均已对邮箱地址、私人域名、账号名称、区域 ID、账户 ID 和 API 令牌等敏感信息进行打码。请在操作时以自己页面实际显示的域名、区域 ID 和令牌为准。</p>
+        </div>
+        <ul class="checklist">
+          <li>已完成 Cloudflare 注册与邮箱验证</li>
+          <li>域名状态显示「您的域现在受 Cloudflare 保护」</li>
+          <li>已保存域名对应的区域 ID（Zone ID）</li>
+          <li>已创建并妥善保存 API 令牌（仅显示一次）</li>
+          <li>已在应用内回填并提示「验证并保存」成功</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+</div>
+
+<footer class="foot">
+  <div class="foot-note">小布的网络设置 · Cloudflare 接入指南。截图中的敏感信息已打码，实际操作请以你的 Cloudflare 控制台和注册商页面为准。</div>
+  <div><a href="/">返回小布的网络设置 →</a></div>
+</footer>
+
+<!-- 图片放大灯箱 -->
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="截图预览">
+  <span class="lb-count" id="lbCount"></span>
+  <button type="button" class="lb-btn lb-close" id="lbClose" aria-label="关闭预览">×</button>
+  <button type="button" class="lb-btn lb-prev" id="lbPrev" aria-label="上一张截图">‹</button>
+  <figure class="lb-figure">
+    <img id="lbImg" alt="">
+    <figcaption class="lb-cap" id="lbCap"></figcaption>
+  </figure>
+  <button type="button" class="lb-btn lb-next" id="lbNext" aria-label="下一张截图">›</button>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var shots = Array.prototype.slice.call(document.querySelectorAll('.shot-btn'));
+  var lb = document.getElementById('lightbox');
+  var lbImg = document.getElementById('lbImg');
+  var lbCap = document.getElementById('lbCap');
+  var lbCount = document.getElementById('lbCount');
+  var btnClose = document.getElementById('lbClose');
+  var btnPrev = document.getElementById('lbPrev');
+  var btnNext = document.getElementById('lbNext');
+  var current = 0;
+  var lastFocus = null;
+
+  function render(i) {
+    if (!shots.length) return;
+    current = (i + shots.length) % shots.length;
+    var trigger = shots[current];
+    var img = trigger.querySelector('img');
+    lbImg.src = img.getAttribute('src');
+    lbImg.alt = img.getAttribute('alt') || '';
+    lbCap.textContent = trigger.getAttribute('data-caption') || '';
+    lbCount.textContent = (current + 1) + ' / ' + shots.length;
+  }
+
+  function openLightbox(i) {
+    lastFocus = shots[i] || null;
+    render(i);
+    lb.hidden = false;
+    document.body.classList.add('lb-open');
+    btnClose.focus();
+  }
+
+  function closeLightbox() {
+    lb.hidden = true;
+    document.body.classList.remove('lb-open');
+    if (lastFocus) { try { lastFocus.focus(); } catch (e) {} }
+  }
+
+  shots.forEach(function (btn, i) {
+    btn.addEventListener('click', function () { openLightbox(i); });
+  });
+
+  btnClose.addEventListener('click', closeLightbox);
+  btnPrev.addEventListener('click', function () { render(current - 1); });
+  btnNext.addEventListener('click', function () { render(current + 1); });
+  lb.addEventListener('click', function (e) { if (e.target === lb) closeLightbox(); });
+
+  document.addEventListener('keydown', function (e) {
+    if (lb.hidden) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeLightbox(); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); render(current - 1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); render(current + 1); }
+  });
+
+  /* 目录高亮与顶部阅读进度 */
+  var tocLinks = Array.prototype.slice.call(document.querySelectorAll('.toc a[href^="#"]'));
+  var sections = tocLinks.map(function (a) {
+    var id = a.getAttribute('href').slice(1);
+    return document.getElementById(id);
+  }).filter(Boolean);
+  var progress = document.getElementById('readProgress');
+  var ticking = false;
+
+  function onScroll() {
+    var y = window.pageYOffset || document.documentElement.scrollTop || 0;
+    var doc = document.documentElement;
+    var max = (doc.scrollHeight - window.innerHeight);
+    if (progress) {
+      var p = max > 0 ? Math.min(1, Math.max(0, y / max)) : 0;
+      progress.style.transform = 'scaleX(' + p.toFixed(4) + ')';
+    }
+    var activeId = '';
+    for (var i = 0; i < sections.length; i++) {
+      if (sections[i].getBoundingClientRect().top <= 150) activeId = sections[i].id;
+    }
+    tocLinks.forEach(function (a) {
+      var on = a.getAttribute('href') === '#' + activeId;
+      a.classList.toggle('active', on);
+      if (on) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current');
+    });
+  }
+
+  function requestScroll() {
+    if (ticking) return;
+    ticking = true;
+    window.requestAnimationFrame(function () { ticking = false; onScroll(); });
+  }
+
+  window.addEventListener('scroll', requestScroll, { passive: true });
+  window.addEventListener('resize', requestScroll, { passive: true });
+  onScroll();
+})();
+</script>
+</body>
+</html>

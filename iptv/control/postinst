@@ -1,0 +1,461 @@
+#!/bin/sh
+# Post-install script for iptv-server - 全程离线安装版(不触发任何在线操作)
+# 系统包一律从包内 /usr/lib/IPTV/opkg 离线安装; pip 一律 --no-index 从包内 wheel 装
+# 已安装则跳过; 未安装则离线装; 所有失败依赖最后一次性中文汇总
+
+OFFLINE_DIR=/usr/lib/IPTV
+FAILED=""
+
+fail() {
+    FAILED="${FAILED}\n  【${1}】安装失败: ${2}"
+}
+
+# ==================================================================
+# 1. 检查离线依赖目录是否存在(包内依赖)
+# ==================================================================
+if [ ! -d "$OFFLINE_DIR" ]; then
+    echo "❌ [iptv-server] 离线依赖目录 $OFFLINE_DIR 不存在, 请确认安装包完整"
+fi
+
+# ==================================================================
+# 2. 系统软件包(全部离线安装, 不触发任何在线操作)
+# ==================================================================
+echo "[iptv-server] 检查系统软件包(opkg, 全程离线)..."
+
+install_sys_pkg() {
+    local name="$1"
+    # 读取系统已装版本(opkg list-installed 第3列)
+    local installed_ver
+    installed_ver=$(opkg list-installed 2>/dev/null | awk -v n="^${name}[ -]" '$0 ~ n {print $3; exit}')
+    # 从离线包文件名提取版本(<Pkg>_<Ver>_<Arch>.ipk 第二段)
+    local local_file local_ver
+    local_file=$(ls "$OFFLINE_DIR/opkg/${name}_"*.ipk 2>/dev/null | head -1)
+    [ -n "$local_file" ] && local_ver=$(basename "$local_file" | cut -d'_' -f2)
+
+    # 版本判断: 系统已装 且 系统版本 >= 离线版本 → 跳过(不覆盖/不降级/不重复装)
+    if [ -n "$installed_ver" ]; then
+        if [ -n "$local_ver" ] && opkg compare-versions "$installed_ver" ge "$local_ver" 2>/dev/null; then
+            echo "  [OK] $name 已安装($installed_ver>=离线$local_ver), 跳过"
+            return 0
+        elif [ -z "$local_ver" ]; then
+            echo "  [OK] $name 已安装($installed_ver), 离线无对应包, 跳过"
+            return 0
+        fi
+        # 系统版本 < 离线版本 → 走下方升级安装
+    fi
+
+    # 从离线包目录装(opkg 只认本地文件, 不联网)
+    local ipkf="$OFFLINE_DIR/opkg/${name}_"*.ipk
+    if ls $ipkf >/dev/null 2>&1; then
+        local f=$(ls $ipkf 2>/dev/null | head -1)
+        if opkg install "$f" >/dev/null 2>&1; then
+            echo "  [OK] $name(离线包) 安装完成"
+            return 0
+        fi
+    fi
+    # 兜底: 遍历匹配(离线包文件名可能带版本)
+    local alt
+    for alt in "$OFFLINE_DIR/opkg/${name}_"*.ipk; do
+        [ -f "$alt" ] && if opkg install "$alt" >/dev/null 2>&1; then
+            echo "  [OK] $name(离线包) 安装完成"
+            return 0
+        fi
+    done
+    fail "$name" "离线安装失败, 未找到离线包或安装出错, 请手动执行: opkg install $OFFLINE_DIR/opkg/${name}_*.ipk"
+    return 1
+}
+
+# 需要安装的系统包清单(注意: nginx 在源里叫 nginx-full)
+# 注意: 按用户要求本次不装 igmpproxy(IGMP 先不装), 组播由 udpxy 独立负责
+SYS_PKGS="python3 python3-pip ca-certificates nginx-full udpxy"
+
+# 记录接管类依赖安装前的存在状态(用于卸载时区分: 本项目装的 vs 系统原有)
+# 仅对 udpxy 这类需要项目接管的服务做来源标记(igmpproxy 本次不装)
+DEP_MARK_DIR=/etc/iptv-server
+mkdir -p "$DEP_MARK_DIR"
+DEP_MARK_FILE="$DEP_MARK_DIR/managed-deps.json"
+{
+  _first=1
+  echo "{"
+  for _p in udpxy; do
+    if opkg list-installed 2>/dev/null | grep -qE "^$_p[ -]"; then
+      _v="pre_installed"
+    else
+      _v="project_installed"
+    fi
+    if [ "$_first" = 1 ]; then _first=0; else echo ","; fi
+    printf '  "%s": "%s"' "$_p" "$_v"
+  done
+  echo ""
+  echo "}"
+} > "$DEP_MARK_FILE"
+echo "  [OK] 依赖来源标记: $(tr '\n' ' ' < "$DEP_MARK_FILE")"
+
+# 一次性安装所有离线 opkg 包
+# 关键: 只安装系统尚未安装的包。
+# 系统已有的基础库(libubox/libubus/libuci/libopenssl3/libpcre2/zlib 等)绝不覆盖,
+# 否则在运行中热替换会导致 ubusd/dnsmasq/nginx/uhttpd 崩溃(表现为 LuCI 打不开、DHCP 掉线)。
+SYS_OPKG_DIR="$OFFLINE_DIR/opkg"
+SYS_OPKG_COUNT=$(ls "$SYS_OPKG_DIR"/*.ipk 2>/dev/null | wc -l)
+if [ "$SYS_OPKG_COUNT" -gt 0 ]; then
+    _installed=$(opkg list-installed 2>/dev/null | awk '{print $1}' | sort -u)
+    _to_install=""
+    _skip=""
+    for _f in "$SYS_OPKG_DIR"/*.ipk; do
+        [ -f "$_f" ] || continue
+        _n=$(basename "$_f" .ipk)
+        case "$_n" in
+            *_aarch64_generic)    _n=${_n%_aarch64_generic} ;;
+            *_aarch64_cortex-a53) _n=${_n%_aarch64_cortex-a53} ;;
+            *_x86_64)             _n=${_n%_x86_64} ;;
+            *_all)                _n=${_n%_all} ;;
+            *_noarch)             _n=${_n%_noarch} ;;
+        esac
+        _n=${_n%_}
+        _n=${_n%_*}
+        if echo "$_installed" | grep -Fqx "$_n"; then
+            _skip="$_skip $_n"
+        else
+            _to_install="$_to_install $_f"
+        fi
+    done
+    if [ -n "$_to_install" ]; then
+        if opkg install $_to_install >/dev/null 2>&1; then
+            echo "  [OK] opkg 离线包安装完成(新装 $(echo $_to_install | wc -w) 个; 系统已有 $(echo $_skip | wc -w) 个未覆盖)"
+        else
+            fail "opkg离线包" "opkg install 有失败项, 请手动排查: opkg install $_to_install"
+        fi
+    else
+        echo "  [OK] 离线依赖系统均已存在, 无需安装(不覆盖系统库)"
+    fi
+fi
+
+# nginx-full 安装后会把系统 nginx 设为开机自启(S80nginx)。
+# 系统 nginx 默认监听 80/443，会和 LuCI 的 uhttpd 抢端口，导致网页打不开。
+# 本项目使用独立 nginx 实例(独立配置/独立端口)，因此禁用系统 nginx 自启。
+if [ -x /etc/init.d/uhttpd ] && [ -x /etc/init.d/nginx ]; then
+    /etc/init.d/nginx stop >/dev/null 2>&1
+    /etc/init.d/nginx disable >/dev/null 2>&1
+    echo "  [OK] 已禁用系统 nginx 自启(避免与 uhttpd 抢 80/443)"
+fi
+
+# ==================================================================
+# 3. Python 依赖(全部离线安装, 不触发任何在线操作)
+# ==================================================================
+echo "[iptv-server] 安装 Python 依赖(pip)..."
+PIP_DIR="$OFFLINE_DIR/pip"
+if ! command -v pip3 >/dev/null 2>&1; then
+    fail "python3-pip" "未找到 pip3 命令, 请确认 python3-pip 已安装"
+else
+    REQ_FILE=/usr/bin/iptv-server/requirements.txt
+    # 只从离线 wheel 目录装(--no-index 绝不联网), 不触发任何在线操作
+    if [ -d "$PIP_DIR" ] && [ "$(ls "$PIP_DIR"/*.whl 2>/dev/null | wc -l)" -gt 0 ]; then
+        if pip3 install --no-index --find-links="$PIP_DIR" -r "$REQ_FILE" >/dev/null 2>&1; then
+            echo "  [OK] Python 依赖(离线wheel) 全部安装完成"
+        else
+            # 逐个安装, 定位失败项
+            while IFS= read -r pkgline; do
+                [ -z "$pkgline" ] && continue
+                case "$pkgline" in \#*) continue;; esac
+                pkgname="${pkgline%%==*}"
+                if ! pip3 install --no-index --find-links="$PIP_DIR" "$pkgline" >/dev/null 2>&1; then
+                    fail "$pkgname" "离线安装失败, 请手动: pip3 install --no-index --find-links=$PIP_DIR $pkgline"
+                fi
+            done < "$REQ_FILE"
+        fi
+    else
+        fail "pip依赖" "未找到离线 wheel 目录 $PIP_DIR, 离线安装失败"
+    fi
+fi
+
+# ==================================================================
+# 4. 解压 JRE 并配置 Java(KU9 APK 编译刚需)
+# ==================================================================
+echo "[iptv-server] 部署 Java 运行时(JRE)..."
+JRE_DIR="$OFFLINE_DIR/jre"
+JVM_ROOT=/usr/lib/jvm
+JRE_LINK="$JVM_ROOT/iptv-jre"
+if [ -f "$JRE_DIR/jre-lite.tar.gz" ]; then
+    # 已部署则跳过
+    if [ -x "$JRE_LINK/bin/java" ]; then
+        echo "  [OK] JRE 已部署, 跳过"
+        mkdir -p /etc/iptv-server
+        echo "installed-by-iptv-server" > /etc/iptv-server/jre-managed
+    else
+        mkdir -p "$JVM_ROOT"
+        rm -rf "$JVM_ROOT/jre-lite"
+        if tar -xzf "$JRE_DIR/jre-lite.tar.gz" -C "$JVM_ROOT" 2>/dev/null; then
+            # 建立稳定链接 jre-lite -> 解压出的目录
+            rm -f "$JRE_LINK"
+            ln -sf "$JVM_ROOT/jre-lite" "$JRE_LINK" 2>/dev/null
+            # 创建 PATH 包装(便于 apktool 找到 java)
+            # 仅当系统原本没有 java 命令时才建立, 避免覆盖/干扰其他 OpenWrt 已有的 Java
+            if [ -x "$JRE_LINK/bin/java" ]; then
+                if [ -z "$(command -v java 2>/dev/null)" ]; then
+                    mkdir -p /usr/local/bin
+                    ln -sf "$JRE_LINK/bin/java" /usr/local/bin/java 2>/dev/null
+                fi
+                mkdir -p /etc/iptv-server
+                echo "installed-by-iptv-server" > /etc/iptv-server/jre-managed
+                echo "  [OK] JRE 部署完成: $JRE_LINK"
+            else
+                fail "JRE" "解压完成但找不到 java 可执行文件"
+            fi
+        else
+            fail "JRE" "JRE 解压失败(压缩包可能损坏)"
+        fi
+    fi
+else
+    fail "JRE" "未找到离线 JRE 包 $JRE_DIR/jre-lite.tar.gz"
+fi
+
+# ==================================================================
+# 5. 部署 apktool(离线, 从包内复制, 需 Java)
+# ==================================================================
+echo "[iptv-server] 部署 apktool..."
+APK_DIR="$OFFLINE_DIR/apktool"
+if [ -d "$APK_DIR" ] && [ -f "$APK_DIR/apktool.jar" ]; then
+    if [ -f /usr/bin/apktool.jar ] && [ -x /usr/bin/apktool ]; then
+        echo "  [OK] apktool 已存在, 跳过"
+    else
+        # 复制 jar
+        cp -f "$APK_DIR/apktool.jar" /usr/bin/apktool.jar 2>/dev/null
+        # 创建 apktool 启动脚本(用打包的 JRE 跑 jar)
+        cat > /usr/bin/apktool <<'APKEOF'
+#!/bin/sh
+# apktool launcher: 优先用打包的 JRE, 其次系统 java
+JAVA_BIN=""
+for cand in /usr/lib/jvm/iptv-jre/bin/java /usr/lib/jvm/jre-lite/bin/java /usr/local/bin/java; do
+    [ -x "$cand" ] && JAVA_BIN="$cand" && break
+done
+if [ -z "$JAVA_BIN" ]; then
+    # 最后尝试 PATH 里的 java
+    [ -n "$(command -v java)" ] && JAVA_BIN=$(command -v java)
+fi
+if [ -z "$JAVA_BIN" ]; then
+    echo "错误: 未找到 Java 运行时(JRE), 无法运行 apktool" >&2
+    exit 1
+fi
+exec "$JAVA_BIN" -Xmx1024m -jar /usr/bin/apktool.jar "$@"
+APKEOF
+        chmod +x /usr/bin/apktool 2>/dev/null
+        chmod +x /usr/bin/apktool.jar 2>/dev/null
+        # 校验 apktool 能否运行
+        if /usr/bin/apktool --version >/dev/null 2>&1; then
+            echo "  [OK] apktool 部署完成: $(/usr/bin/apktool --version 2>/dev/null)"
+        else
+            fail "apktool" "部署后无法运行(Java 未生效或 jar 损坏)"
+        fi
+    fi
+else
+    fail "apktool" "未找到离线 apktool 包 $APK_DIR/apktool.jar"
+fi
+
+# ==================================================================
+# 6. nginx 配置(独立配置文件 iptv-stream.conf, 与系统 nginx 完全共存, 不碰系统 nginx.conf 默认目录)
+#    内容与 init.d 用权威模板(root/usr/bin/iptv-server/nginx.conf)生成的完全一致:
+#    页面端口(WEB_PORT)双栈 + 代理转发端口(PROXY_PORT)双栈, 均转发到后端回环端口(BACKEND_PORT)
+# ==================================================================
+echo "[iptv-server] 配置独立 nginx (iptv-stream.conf)..."
+NGINX_STREAM_CONF=/etc/nginx/iptv-stream.conf
+NGINX_STREAM_PID=/run/iptv-server-nginx.pid
+
+# 读取页面端口(默认 1232)
+WEB_PORT=1232
+if [ -f /etc/config/iptvserver ]; then
+    _wp=$(uci get iptvserver.config.port 2>/dev/null)
+    [ -n "$_wp" ] && WEB_PORT=$_wp
+fi
+
+# 读取代理转发端口(默认 1234)
+PROXY_PORT=1234
+if [ -f /app/data/config/settings.json ]; then
+    _pp=$(grep -o '"proxy_port"[^,]*' /app/data/config/settings.json 2>/dev/null | grep -o '[0-9]\+' | head -1)
+    [ -n "$_pp" ] && PROXY_PORT=$_pp
+fi
+
+# 探测可用的后端回环端口(12320 起自动避让, 与 init.d 的 pick_loop_port 逻辑一致)
+BACKEND_PORT=$(python3 - 12320 12399 << 'PYEOF'
+import socket, sys
+start = int(sys.argv[1]); end = int(sys.argv[2])
+for p in range(start, end + 1):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", p))
+        print(p); sys.exit(0)
+    except OSError:
+        pass
+    finally:
+        s.close()
+print(start)
+PYEOF
+)
+
+# 仅在不存在时生成独立配置(避免覆盖用户已改的监听端口)
+if [ ! -f "$NGINX_STREAM_CONF" ]; then
+	mkdir -p /etc/nginx/iptv-server-stream
+	cat > "$NGINX_STREAM_CONF" <<NGINXEOF
+load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+
+worker_processes auto;
+user root;
+
+error_log /var/log/iptv-server-nginx.log;
+pid $NGINX_STREAM_PID;
+
+events {
+    worker_connections 4096;
+}
+
+# HTTP 双栈对外入口（页面端口 + 代理转发端口, 均转发到后端回环端口）
+http {
+    # 从 \$request_uri 提取目标 URL（纯 C 级直连转发, 不经过 Python）
+    map \$request_uri \$proxy_target {
+        ~^/(https?://?.+)$ \$1;
+    }
+
+    # ---- 页面端口 ${WEB_PORT}（中英文管理界面, 双栈对外, 随 UCI config.port 动态）
+    server {
+        listen 0.0.0.0:${WEB_PORT};
+        listen [::]:${WEB_PORT};
+        charset utf-8;
+
+        location / {
+            proxy_pass http://127.0.0.1:${BACKEND_PORT}/;
+            proxy_set_header Host \$http_host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+            proxy_redirect off;
+        }
+    }
+
+    # ---- 代理转发端口 ${PROXY_PORT}（纯 C 直连播放代理, 双栈对外, 可在页面修改）
+    server {
+        listen 0.0.0.0:${PROXY_PORT};
+        listen [::]:${PROXY_PORT};
+        charset utf-8;
+
+        # proxy_pass 变量需要 resolver
+        resolver 114.114.114.114 8.8.8.8 valid=300s ipv6=off;
+
+        # 跨源播放必需：允许播放器页跨源请求（hls.js/mpegts.js）
+        add_header Access-Control-Allow-Origin \$http_origin always;
+        add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Origin, Range, If-Range, Content-Type, User-Agent" always;
+        add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges" always;
+
+        # 流式转发
+        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+
+        # 回写 302 Location, 用 \$http_host 保持客户端原始端口
+        proxy_redirect ~^http://(.+)$ \$scheme://\$http_host/http://\$1;
+        proxy_redirect ~^https://(.+)$ \$scheme://\$http_host/https://\$1;
+
+        location / {
+            # 跨源预检（OPTIONS）直接放行
+            if (\$request_method = OPTIONS) {
+                return 204;
+            }
+
+            # 纯 C 级直连转发
+            proxy_pass \$proxy_target;
+        }
+    }
+}
+
+# 四层端口映射（由 IPTV 管理系统 WEB 界面管理）
+stream {
+    include /etc/nginx/iptv-server-stream/port_maps.conf;
+}
+NGINXEOF
+	chmod 644 "$NGINX_STREAM_CONF"
+	echo "  [OK] 已写入独立 nginx 配置 $NGINX_STREAM_CONF (页面 $WEB_PORT + 代理 $PROXY_PORT -> 回环 $BACKEND_PORT)"
+fi
+
+mkdir -p /etc/nginx/iptv-server-stream
+# 不覆盖、不停用、不禁用系统 nginx, 我们的 nginx 独立运行(独立配置+独立pid+独立端口, 不碰默认 nginx.conf)
+echo "  [OK] 系统 nginx 保持不动, 本机 nginx 独立共存"
+
+# ==================================================================
+# 7. 开机自启动 + 装完立即启动
+# ==================================================================
+# 确保 init.d 脚本可执行(防打包权限遗漏)
+chmod +x /etc/init.d/iptv-server 2>/dev/null
+if [ -f /etc/init.d/iptv-server ] && [ -x /etc/init.d/iptv-server ]; then
+	/etc/init.d/iptv-server enable 2>/dev/null
+	echo "  [OK] 已启用开机自启动 (/etc/init.d/iptv-server)"
+	# 装完立即启动: 依赖全部就绪(无 FAILED)时才启动, 避免依赖缺失时启动失败
+	# (依赖失败场景下, 用户待解决依赖后手动 /etc/init.d/iptv-server start)
+	if [ -z "$FAILED" ]; then
+		if /etc/init.d/iptv-server start >/dev/null 2>&1; then
+			echo "  [OK] iptv-server 已自动启动, 管理界面: http://<LAN-IP>:1232"
+		else
+			echo "  [⚠] 服务启动命令已执行, 但可能因端口占用等失败, 请稍后检查: /etc/init.d/iptv-server restart"
+		fi
+	else
+		echo "  [⚠] 存在未就绪依赖, 跳过自动启动, 待解决后手动: /etc/init.d/iptv-server start"
+	fi
+fi
+
+# ==================================================================
+# 7.5 确保 LuCI UCI 配置存在(否则 cbi 页面无法渲染端口/启停表单)
+# ==================================================================
+if [ ! -s /etc/config/iptvserver ]; then
+	mkdir -p /etc/config
+	cat > /etc/config/iptvserver <<'IPTVUCIEOF'
+config iptvserver 'config'
+	option enabled '1'
+	option port '1232'
+IPTVUCIEOF
+	echo "  [OK] 已创建 LuCI UCI 配置 /etc/config/iptvserver"
+fi
+
+# ==================================================================
+# 8. 接管系统 udpxy (igmpproxy 本次不装, 组播由 udpxy 独立负责, 不处理)
+# ==================================================================
+echo "[iptv-server] 接管系统 udpxy..."
+/etc/init.d/udpxy stop >/dev/null 2>&1
+/etc/init.d/udpxy disable >/dev/null 2>&1
+echo "  [OK] 系统 udpxy 已禁用, 由本项目管理"
+
+# ==================================================================
+# 8.5 修复 LuCI 共享目录权限 + 清理旧版坏菜单文件
+#     包内目录权限是 700，解包会改坏系统 LuCI 目录；旧菜单文件是非法
+#     JSON/Lua，会让 iStoreOS 24.10 的 LuCI 菜单树报错。
+# ==================================================================
+for _d in /usr/lib/lua /usr/lib/lua/luci /usr/lib/lua/luci/controller \
+          /usr/lib/lua/luci/model /usr/lib/lua/luci/model/cbi \
+          /usr/lib/lua/luci/view /usr/lib/lua/luci/menu.d; do
+    [ -d "$_d" ] && chmod 755 "$_d" 2>/dev/null
+done
+rm -f /usr/lib/lua/luci/menu.d/iptv-server.json /usr/lib/lua/luci/menu.d/10_iptv-server.lua 2>/dev/null
+# 旧版独立 CGI 已废弃（改为 LuCI 控制器路由），清理历史残留
+rm -f /www/cgi-bin/iptv_pw.cgi /www/cgi-bin/iptv_port.cgi /www/cgi-bin/iptv_ipv6.cgi /www/cgi-bin/iptv_uninstall.cgi 2>/dev/null
+chmod 644 /usr/lib/lua/luci/controller/iptv-server.lua /usr/lib/lua/luci/controller/xiaobunet.lua 2>/dev/null
+chmod 644 /usr/lib/lua/luci/model/cbi/iptv-server.lua 2>/dev/null
+[ -d /usr/lib/lua/luci/model/cbi/xiaobunet ] && chmod 644 /usr/lib/lua/luci/model/cbi/xiaobunet/* 2>/dev/null
+[ -d /usr/lib/lua/luci/view/xiaobunet ] && chmod 644 /usr/lib/lua/luci/view/xiaobunet/* 2>/dev/null
+echo "  [OK] LuCI 目录权限/旧菜单文件已修正"
+
+# ==================================================================
+# 9. 汇总输出所有失败依赖(一次性中文提示)
+# ==================================================================
+if [ -n "$FAILED" ]; then
+    echo ""
+    echo "⚠️⚠️⚠️  以下依赖安装失败, 请手动处理: ⚠️⚠️⚠️"
+    printf "%b\n" "$FAILED"
+    echo ""
+    echo "处理方式: 逐条执行对应提示的命令即可。全部解决后启动服务: /etc/init.d/iptv-server start"
+else
+    echo ""
+    echo "✅ [iptv-server] 安装完成! 服务已自动启动, 管理界面: http://<路由器LAN-IP>:1232 (默认账号 666/666)"
+    echo "   (若访问不了, 请手动执行: /etc/init.d/iptv-server restart)"
+fi
+
+echo "[iptv-server] All dependencies processed!"

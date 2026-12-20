@@ -1,0 +1,288 @@
+#!/bin/sh /etc/rc.common
+START=90
+STOP=10
+EXTRA_COMMANDS="refresh_nginx"
+EXTRA_HELP="	refresh_nginx	重新生成并 reload 对外 nginx(不重启后端)"
+
+APP_NAME=iptv-server
+APP_DIR=/usr/bin/iptv-server
+NGINX_PID=/var/run/iptv-server-nginx.pid
+
+# 回环端口探测范围: 后端 uvicorn 默认 12320, 被占用自动 +1 避让(避免与其他服务/项目2冲突启动失败)
+LOOP_START=12320
+LOOP_END=12399
+
+# 程序运行时读取的图标目录（config.DATA_ROOT/icons，DATA_ROOT 默认 /app/data）
+DATA_ROOT=/app/data
+ICONS_SRC_DIR=$APP_DIR/icons
+ICONS_DST_DIR=$DATA_ROOT/icons
+
+init_icons() {
+	# 首次/空目录时，把内置图标（/usr/bin/iptv-server/icons）初始化到运行目录 /app/data/icons
+	# 仅当目标为空时才复制，避免覆盖用户已上传/管理的图标
+	if [ ! -d "$ICONS_SRC_DIR" ]; then
+		echo "Warning: 内置图标源目录 $ICONS_SRC_DIR 不存在，跳过初始化"
+		return 0
+	fi
+	mkdir -p "$ICONS_DST_DIR"
+	if [ -z "$(ls -A "$ICONS_DST_DIR" 2>/dev/null)" ]; then
+		echo "初始化图标: $ICONS_SRC_DIR -> $ICONS_DST_DIR"
+		cp -f "$ICONS_SRC_DIR"/* "$ICONS_DST_DIR"/ 2>/dev/null
+		local cnt=$(ls "$ICONS_DST_DIR" 2>/dev/null | wc -l)
+		echo "图标初始化完成，共 $cnt 个"
+	else
+		echo "图标目录已存在内容，跳过初始化（保留用户已上传图标）"
+	fi
+}
+
+pick_loop_port() {
+    python3 - "$LOOP_START" "$LOOP_END" << 'PYEOF'
+import socket, sys
+start = int(sys.argv[1]); end = int(sys.argv[2])
+for p in range(start, end + 1):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", p))
+        print(p)
+        sys.exit(0)
+    except OSError:
+        pass
+    finally:
+        s.close()
+print(start)  # 全被占则退回默认(极罕见)
+PYEOF
+}
+
+get_ipv6_listen() {
+    # 读取 IPv6 监听选择(none默认/wan/item:id/具体IPv6), 返回 "" 或 "[具体IPv6]"
+    local v=$(uci get iptvserver.config.ipv6_listen 2>/dev/null)
+    [ -z "$v" ] && v=none
+    case "$v" in
+        # 「默认(所有 IPv6)」已取消; 默认/旧 all 都不监听
+        none|all|"") echo ""; return 0 ;;
+        wan|item:*|*:*)
+            # 项目2 服务不可用时(watchdog 写的标记): item 配置回退为不监听
+            case "$v" in item:*) [ -f /tmp/iptv-xb-unavailable ] && { echo ""; return 0; } ;; esac
+            # 纯标准库解析(不导入 fastapi), 约 0.1s; 地址未就绪则不监听
+            local ip=$(python3 /usr/bin/iptv-server/app/ipv6_resolve.py resolve "$v" 2>/dev/null)
+            [ -n "$ip" ] && echo "[$ip]" || echo ""
+            return 0 ;;
+        *) echo ""; return 0 ;;
+    esac
+}
+
+# 选中多IPv6条目时, 该地址的 80 也监听本页面(内容同 WEB_PORT)。
+# 选 wan/none、地址未就绪、或该地址已被 uhttpd(LuCI 首页)占用时, 不生成 80。
+get_ipv6_listen_80() {
+    [ -f /tmp/iptv-xb-unavailable ] && { echo ""; return 0; }
+    local v=$(uci get iptvserver.config.ipv6_listen 2>/dev/null)
+    case "$v" in item:*) ;; *) echo ""; return 0 ;; esac
+    local ip=$(python3 /usr/bin/iptv-server/app/ipv6_resolve.py resolve "$v" 2>/dev/null)
+    [ -z "$ip" ] && { echo ""; return 0; }
+    local uhttp=$(uci get uhttpd.main.listen_http 2>/dev/null)
+    case "$uhttp" in
+        *"[$ip]:80"*|*"[::]:80"*) echo ""; return 0 ;;
+    esac
+    echo "[$ip]"
+}
+
+# 按模板生成对外 nginx 配置(页面/代理/80 监听)
+gen_nginx_conf() {
+	local web_port="$1" proxy_port="$2" backend_port="$3"
+	local ipvv6=$(get_ipv6_listen)
+	local ipv80=$(get_ipv6_listen_80)
+	local tmp="${NGINX_CONF}.tmp"
+	if [ -z "$ipvv6" ]; then
+		# 不监听 IPv6: 删除含 IPv6 监听占位符的行(只留 IPv4)
+		sed -e "/__WEB_IPV6__/d" -e "/__PROXY_IPV6__/d" -e "/__WEB_IPV6_80__/d" \
+		    -e "s/__WEB_PORT__/$web_port/g" -e "s/__PROXY_PORT__/$proxy_port/g" -e "s/__BACKEND_PORT__/$backend_port/g" "$NGINX_TEMPLATE" > "$tmp"
+	else
+		sed -e "s/__WEB_PORT__/$web_port/g" -e "s/__PROXY_PORT__/$proxy_port/g" -e "s/__BACKEND_PORT__/$backend_port/g" \
+		    -e "s/__WEB_IPV6__/$ipvv6/g" -e "s/__PROXY_IPV6__/$ipvv6/g" "$NGINX_TEMPLATE" > "$tmp"
+		if [ -z "$ipv80" ]; then
+			sed -i "/__WEB_IPV6_80__/d" "$tmp"
+		else
+			sed -i "s/__WEB_IPV6_80__/$ipv80/g" "$tmp"
+		fi
+	fi
+	mv "$tmp" "$NGINX_CONF"
+	echo "  已从模板重建 $NGINX_CONF (页面端口 $web_port, 代理端口 $proxy_port, IPv6监听 $ipvv6, 80监听 ${ipv80:-无})"
+}
+
+# 整体重启 stream nginx(参数显式传入, 供 refresh 兜底: reload 失败/配置校验失败时)
+restart_nginx() {
+	local web="$1" proxy="$2" backend="$3"
+	[ -z "$web" ] && web=1232
+	[ -z "$proxy" ] && proxy=1234
+	[ -z "$backend" ] && backend=$(pick_loop_port)
+	mkdir -p /var/lib/nginx /var/log/nginx
+	NGINX_CONF=/etc/nginx/iptv-stream.conf
+	NGINX_TEMPLATE=$APP_DIR/nginx.conf
+	stop_nginx
+	# 按命令行兜底清理残留(conf 无效时 nginx -s stop 可能发不出信号)
+	for p in $(ps w | grep "$NGINX_CONF" | grep -v grep | awk '{print $1}'); do
+		kill -9 $p 2>/dev/null
+	done
+	sleep 1
+	gen_nginx_conf "$web" "$proxy" "$backend"
+	nginx -c "$NGINX_CONF" 2>>/var/log/iptv-server.log
+	sleep 1
+	echo "  stream nginx restarted (web=$web proxy=$proxy -> 127.0.0.1:$backend)"
+}
+
+# 只重新生成配置并 reload(不重启后端), 供 watchdog 跟随条目地址/前缀变化
+refresh_nginx() {
+	NGINX_CONF=/etc/nginx/iptv-stream.conf
+	NGINX_TEMPLATE=$APP_DIR/nginx.conf
+	[ -f "$NGINX_TEMPLATE" ] || return 1
+	local web=$(uci get iptvserver.config.port 2>/dev/null); [ -z "$web" ] && web=1232
+	local proxy=$(sed -n 's/.*listen[[:space:]]*0.0.0.0:\([0-9]*\).*$/\1/p' "$NGINX_CONF" 2>/dev/null | grep -v "^$web$" | head -1)
+	[ -z "$proxy" ] && proxy=1234
+	local backend=$(sed -n 's/.*proxy_pass http:\/\/127\.0\.0\.1:\([0-9]*\).*$/\1/p' "$NGINX_CONF" 2>/dev/null | head -1)
+	[ -z "$backend" ] && backend=12320
+	gen_nginx_conf "$web" "$proxy" "$backend"
+	if [ -f "$NGINX_PID" ] && kill -0 "$(cat $NGINX_PID 2>/dev/null)" 2>/dev/null; then
+		if ! nginx -t -c "$NGINX_CONF" >/dev/null 2>&1; then
+			echo "  nginx 配置校验失败, 整体重启"
+			restart_nginx "$web" "$proxy" "$backend"
+			return 0
+		fi
+		nginx -s reload -c "$NGINX_CONF" >/dev/null 2>&1
+		sleep 1
+		# 校验 reload 是否真的生效(换前缀时新地址可能尚未绑定, reload 会静默失败)
+		local v6=$(get_ipv6_listen)
+		v6=${v6#[}; v6=${v6%]}
+		if [ -n "$v6" ] && ! netstat -lnt 2>/dev/null | grep -q "$v6:$web"; then
+			echo "  nginx reload 未生效($v6 未监听), 整体重启"
+			restart_nginx "$web" "$proxy" "$backend"
+			return 0
+		fi
+		echo "  nginx reloaded (v6=$(get_ipv6_listen) v80=$(get_ipv6_listen_80))"
+	else
+		restart_nginx "$web" "$proxy" "$backend"
+	fi
+}
+
+start_nginx() {
+	# 启动独立 stream nginx（四层端口映射，仅监听我们自己的端口, 与系统 nginx 完全共存）
+	# 系统 nginx 可能被禁用(不会创建 /var/lib/nginx), 项目自己保证运行目录存在,
+	# 否则 nginx 启动时报 mkdir() "/var/lib/nginx/body" failed, 页面/代理端口全起不来。
+	# /var/log/nginx 是 nginx 默认 access_log 路径, 系统 nginx 的 init 也会建。
+	mkdir -p /var/lib/nginx /var/log/nginx
+	NGINX_CONF=/etc/nginx/iptv-stream.conf
+	# 权威模板(单进程后端方案: 对外双栈 页面端口 + 代理转发 -> 127.0.0.1:12320)
+	NGINX_TEMPLATE=$APP_DIR/nginx.conf
+	# 读取当前应生效的代理转发端口: 优先 settings.json(用户改过则保留), 其次旧 conf 里的代理端口, 最后默认 1234。
+	PROXY_PORT=1234
+	# 1) settings.json 里记录的代理端口(用户改过后在此)
+	SETTINGS_PP=$(python3 -c "import json;print(json.load(open('/app/data/config/settings.json')).get('proxy_port',''))" 2>/dev/null)
+	if [ -n "$SETTINGS_PP" ] && [ "$SETTINGS_PP" -gt 0 ] 2>/dev/null; then
+		PROXY_PORT=$SETTINGS_PP
+	else
+		# 2) 从旧 conf 解析已生效的代理端口(避免重建时把用户改的端口重置回默认)
+		CONF_PP=$(sed -n 's/.*listen[[:space:]]*0.0.0.0:\([0-9]*\).*$/\1/p' "$NGINX_CONF" 2>/dev/null | grep -v "$WEB_PORT" | head -1)
+		if [ -n "$CONF_PP" ] && [ "$CONF_PP" -gt 0 ] 2>/dev/null; then
+			PROXY_PORT=$CONF_PP
+		fi
+	fi
+	# 模板里 页面端口用 __WEB_PORT__、代理端口用 __PROXY_PORT__、IPv6监听用 __WEB_IPV6__/__PROXY_IPV6__ 占位符, 启动时替换成实际值
+	# 每次基于模板重建(保证端口/IPv6监听变更都生效)
+	if [ -f "$NGINX_TEMPLATE" ]; then
+		gen_nginx_conf "$WEB_PORT" "$PROXY_PORT" "$BACKEND_PORT"
+	fi
+	if [ -f "$NGINX_CONF" ]; then
+		if [ -f "$NGINX_PID" ] && kill -0 "$(cat $NGINX_PID 2>/dev/null)" 2>/dev/null; then
+			echo "  stream nginx already running"
+		else
+			echo "  Starting stream nginx (port forward)..."
+			nginx -c "$NGINX_CONF" 2>>/var/log/iptv-server.log
+			sleep 1
+			if [ -f "$NGINX_PID" ]; then
+				echo "  stream nginx started (pid $(cat $NGINX_PID))"
+			else
+				echo "  Warning: nginx started but no pid file"
+			fi
+		fi
+	fi
+}
+
+stop_nginx() {
+	# 停止本项目独立 nginx（基于独立 pid 文件, 不碰系统 nginx）
+	local pid="$(cat $NGINX_PID 2>/dev/null)"
+	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+		echo "  Stopping stream nginx..."
+		kill "$pid" 2>/dev/null
+		sleep 1
+	fi
+	rm -f "$NGINX_PID"
+}
+
+start() {
+	. /lib/functions.sh
+	config_load iptvserver
+	config_get enabled config enabled 1
+	if [ "$enabled" != "1" ]; then
+		echo "IPTV Server is disabled"
+		return 1
+	fi
+	config_get port config port 1232
+	WEB_PORT="$port"
+	echo "Starting IPTV Server on port $WEB_PORT (IPv4 + IPv6)..."
+	mkdir -p /var/lib/iptv-server
+	cd $APP_DIR
+	ulimit -n 65535
+	# 首次/空目录时初始化内置图标到运行目录
+	init_icons
+	# 探测可用的后端回环端口(被占用自动避让, 保证安装/重启不因端口占用失败)
+	BACKEND_PORT=$(pick_loop_port)
+	echo "  后端回环端口选定: 127.0.0.1:$BACKEND_PORT"
+	# 先启动 stream nginx（端口映射，页面端口按 WEB_PORT 动态, 后端按 BACKEND_PORT 动态）
+	start_nginx
+	# 自动同步防火墙规则（放行项目端口并置顶，保全新系统也能公网访问）
+	echo "Syncing firewall rules..."
+	(cd $APP_DIR && python3 -c "from app import firewall_mgr; firewall_mgr.sync_firewall()" >> /var/log/iptv-server.log 2>&1 &) || echo "Warning: firewall sync started async"
+	# 后端 uvicorn 绑定回环端口(对外页面端口由 nginx 双栈监听)
+	# --no-access-log 关闭 uvicorn 访问日志(前端轮询 GET /api/* 会刷屏), 日志只留业务日志
+	python3 -m uvicorn app.main:app --host 127.0.0.1 --port $BACKEND_PORT --root-path /iptv-server --workers 1 --no-access-log > /var/log/iptv-server.log 2>&1 &
+	echo $! > /var/run/iptv-server-v4.pid
+	echo "Started uv on 127.0.0.1:$BACKEND_PORT (nginx dual-stack 对外 $WEB_PORT/1234)"
+}
+
+stop() {
+	echo "Stopping IPTV Server..."
+	# 停止 stream nginx（端口映射）
+	stop_nginx
+	# 清理所有本项目 uvicorn 进程(避免僵尸进程占用端口)
+	# 1) 先按 pid 文件 kill
+	for pf in /var/run/iptv-server-v4.pid /var/run/iptv-server-v6.pid /var/run/iptv-server.pid; do
+		[ -f "$pf" ] && kill -9 "$(cat "$pf" 2>/dev/null)" 2>/dev/null
+	done
+	# 2) 再按命令行特征补杀: BusyBox 无 pkill, 用遍历 /proc 找本项目回环 uvicorn
+	#    精确按 cwd 属于 /usr/bin/iptv-server(不误杀 xiaobu-net 等其他回环 uvicorn)
+	for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+		if tr "\0" " " < /proc/$pid/cmdline 2>/dev/null | grep -q "uvicorn.*app\.main:app.*--host 127\.0\.0\.1"; then
+			cwd=$(ls -l /proc/$pid/cwd 2>/dev/null | awk '{print $NF}')
+			case "$cwd" in
+				*/iptv-server) kill -9 "$pid" 2>/dev/null ;;
+			esac
+		fi
+	done
+	# 3) 等待本项目回环端口(12320-12399)释放, 避免 start 时新进程 bind 失败
+	i=0
+	while [ $i -lt 25 ]; do
+		if netstat -ltn 2>/dev/null | grep -qE "127.0.0.1:123[0-9][0-9]"; then
+			sleep 1; i=$((i+1))
+		else
+			break
+		fi
+	done
+	rm -f /var/run/iptv-server-v4.pid /var/run/iptv-server-v6.pid /var/run/iptv-server.pid
+	echo "Stopped"
+}
+
+restart() {
+	stop
+	sleep 1
+	start
+}

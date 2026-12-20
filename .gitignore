@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# 大文件静态资源/离线依赖/构建产物不进入源码仓库
+iptv/root/usr/bin/iptv-server/static/不要动/
+net/root/usr/bin/xiaobu-net/static/wg/
+iptv/root/usr/lib/IPTV/
+net/root/usr/lib/xiaobu-net/
+**/*.ipk
+**/*.run
+**/*.fpk

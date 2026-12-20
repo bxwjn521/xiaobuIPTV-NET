@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""构建并发布 xiaobuIPTV-NET 在线升级 Release。
+
+用法示例:
+  python3 tools/build_release.py \
+    --version 2026.12.20 \
+    --iptv-src /path/to/项目1/代码快照 \
+    --net-src /path/to/项目2/代码快照 \
+    --key /path/to/private_ed25519.pem \
+    --out dist \
+    --changelog "修复..." \
+    --installer /path/to/istoreos-install-all.run \
+    --publish
+
+如果 --iptv-src/--net-src 不指定, 默认使用仓库内 iptv/ 和 net/。
+注意: 仓库内默认不包含大体积 static/不要动 和 static/wg, 构建 assets 包时
+请通过 --iptv-src/--net-src 指定包含完整大文件的本地源码目录。
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO_SLUG_DEFAULT = "bxwjn521/xiaobuIPTV-NET"
+
+PROJECTS = {
+    "iptv": {
+        "dir_rel": "iptv",
+        "app_rel": "usr/bin/iptv-server",
+        "version_rel": "root/usr/bin/iptv-server/VERSION",
+        "replace_dirs": [
+            "usr/bin/iptv-server/app",
+            "usr/bin/iptv-server/static/js",
+            "usr/lib/lua/luci/view/iptv-server",
+        ],
+        "replace_files": [
+            "usr/bin/iptv-server/VERSION",
+            "usr/bin/iptv-server/nginx.conf",
+            "usr/bin/iptv-server/requirements.txt",
+            "usr/bin/iptv-server/static/index.html",
+            "usr/bin/iptv-server/static/favicon.svg",
+            "etc/init.d/iptv-server",
+            "usr/lib/lua/luci/controller/iptv-server.lua",
+            "usr/lib/lua/luci/model/cbi/iptv-server.lua",
+        ],
+        "asset_dirs": [
+            "usr/bin/iptv-server/static/不要动",
+        ],
+        "asset_marker": "usr/bin/iptv-server/static/不要动/.xiaobu_assets_version",
+    },
+    "net": {
+        "dir_rel": "net",
+        "app_rel": "usr/bin/xiaobu-net",
+        "version_rel": "root/usr/bin/xiaobu-net/VERSION",
+        "replace_dirs": [
+            "usr/bin/xiaobu-net/app",
+            "usr/bin/xiaobu-net/bin",
+            "usr/bin/xiaobu-net/static/js",
+            "usr/bin/xiaobu-net/static/tutorial",
+            "usr/lib/lua/luci/model/cbi/xiaobunet",
+            "usr/lib/lua/luci/view/xiaobunet",
+        ],
+        "replace_files": [
+            "usr/bin/xiaobu-net/VERSION",
+            "usr/bin/xiaobu-net/nginx.conf",
+            "usr/bin/xiaobu-net/requirements.txt",
+            "usr/bin/xiaobu-net/uninstall.sh",
+            "usr/bin/xiaobu-net/static/index.html",
+            "usr/bin/xiaobu-net/static/file.html",
+            "usr/bin/xiaobu-net/static/favicon.svg",
+            "usr/bin/xiaobu-net/static/stun-tutorial.html",
+            "etc/init.d/xiaobu-net",
+            "usr/lib/lua/luci/controller/xiaobunet.lua",
+        ],
+        "asset_dirs": [
+            "usr/bin/xiaobu-net/static/wg",
+        ],
+        "asset_marker": "usr/bin/xiaobu-net/static/wg/.xiaobu_assets_version",
+    },
+}
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def file_mode(rel):
+    if rel.startswith("etc/init.d/") or "/bin/" in ("/" + rel) or rel.endswith(".sh"):
+        return 0o755
+    return 0o644
+
+
+def add_file(tf, src, arcname, content=None, mode=None):
+    ti = tf.gettarinfo(str(src), arcname=arcname)
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = "root"
+    ti.mode = mode if mode is not None else file_mode(arcname)
+    ti.mtime = int(time.time())
+    if content is not None:
+        ti.size = len(content)
+        import io
+        f = io.BytesIO(content)
+        tf.addfile(ti, f)
+    else:
+        with open(src, "rb") as f:
+            tf.addfile(ti, f)
+
+
+def add_rel(tf, src_root, rel, marker_override=None):
+    """rel 为相对根目录路径; marker_override: (marker_rel, bytes)"""
+    src = Path(src_root) / rel
+    if not src.exists():
+        return False
+    if src.is_file():
+        add_file(tf, src, rel)
+        return True
+    if not src.is_dir():
+        return False
+    # 添加目录条目(保证空目录存在)
+    ti = tarfile.TarInfo(rel.rstrip("/"))
+    ti.type = tarfile.DIRTYPE
+    ti.mode = 0o755
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = "root"
+    ti.mtime = int(time.time())
+    tf.addfile(ti)
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames[:] = sorted([d for d in dirnames if d != "__pycache__"])
+        dirnames = [d for d in dirnames if d not in ("__pycache__",)]
+        for fn in sorted(filenames):
+            if fn.endswith(".pyc") or fn == "__pycache__":
+                continue
+            full = Path(dirpath) / fn
+            rel_full = full.relative_to(Path(src_root)).as_posix()
+            if marker_override and rel_full == marker_override[0]:
+                add_file(tf, full, rel_full, content=marker_override[1], mode=0o644)
+            else:
+                add_file(tf, full, rel_full)
+    return True
+
+
+def build_core_tar(src_root, project_cfg, version, out_path):
+    root_dir = Path(src_root) / "root"
+    with tarfile.open(out_path, "w:gz", compresslevel=9) as tf:
+        for rel in project_cfg["replace_dirs"]:
+            if not add_rel(tf, root_dir, rel):
+                raise RuntimeError(f"缺少源码目录: {root_dir}/{rel}")
+        for rel in project_cfg["replace_files"]:
+            if not add_rel(tf, root_dir, rel):
+                raise RuntimeError(f"缺少源码文件: {root_dir}/{rel}")
+    return out_path
+
+
+def build_assets_tar(src_root, project_cfg, version, out_path):
+    src_root = Path(src_root)
+    has_any = False
+    with tarfile.open(out_path, "w:gz", compresslevel=1) as tf:
+        for rel in project_cfg["asset_dirs"]:
+            if not (src_root / "root" / rel).is_dir():
+                continue
+            has_any = True
+            marker = project_cfg["asset_marker"]
+            if not add_rel(tf, src_root / "root", rel, marker_override=(marker, (version + "\n").encode())):
+                raise RuntimeError(f"添加资源目录失败: {rel}")
+        if not has_any:
+            # 没有大文件资源目录: 不生成 assets 包
+            tf.close()
+            try:
+                Path(out_path).unlink()
+            except Exception:
+                pass
+            return None
+    return out_path
+
+
+def sign_manifest(manifest_path, sig_path, key_path):
+    r = subprocess.run(
+        ["openssl", "pkeyutl", "-sign", "-inkey", str(key_path), "-rawin",
+         "-in", str(manifest_path), "-out", str(sig_path) + ".bin"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"签名失败: {r.stderr}")
+    raw = Path(str(sig_path) + ".bin").read_bytes()
+    Path(str(sig_path) + ".bin").unlink()
+    if len(raw) != 64:
+        raise RuntimeError("签名长度异常")
+    Path(sig_path).write_text(raw.hex() + "\n", encoding="utf-8")
+
+
+def read_token():
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if tok:
+        return tok.strip()
+    hosts = Path("/root/.config/gh/hosts.yml")
+    if hosts.exists():
+        import re
+        m = re.search(r"oauth_token:\s*(\S+)", hosts.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1).strip()
+    raise RuntimeError("未找到 GitHub Token（设置 GITHUB_TOKEN 或 gh hosts.yml）")
+
+
+def api(token, method, path, data=None, timeout=60):
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(
+        "https://api.github.com" + path, data=body, method=method,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "xiaobu-release",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode()
+            return r.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode()
+        try:
+            return e.code, json.loads(raw) if raw else {}
+        except Exception:
+            return e.code, {"message": raw}
+
+
+def upload_asset(token, slug, release_id, path, name=None, timeout=1800):
+    path = Path(path)
+    name = name or path.name
+    size = path.stat().st_size
+    conn = http.client.HTTPSConnection("uploads.github.com", timeout=timeout)
+    q = urllib.parse.urlencode({"name": name})
+    conn.putrequest("POST", f"/repos/{slug}/releases/{release_id}/assets?{q}")
+    conn.putheader("Authorization", "Bearer " + token)
+    conn.putheader("Accept", "application/vnd.github+json")
+    conn.putheader("User-Agent", "xiaobu-release")
+    conn.putheader("Content-Type", "application/octet-stream")
+    conn.putheader("Content-Length", str(size))
+    conn.endheaders()
+    sent = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            conn.send(chunk)
+            sent += len(chunk)
+            if size > 50 * 1024 * 1024 and sent % (20 * 1024 * 1024) < 1024 * 1024:
+                print(f"  上传 {name}: {sent // 1024 // 1024}/{size // 1024 // 1024} MB", flush=True)
+    resp = conn.getresponse()
+    body = resp.read().decode(errors="replace")
+    conn.close()
+    if resp.status not in (201, 200):
+        raise RuntimeError(f"上传 {name} 失败: HTTP {resp.status} {body[:500]}")
+    return json.loads(body)
+
+
+def publish_release(slug, token, tag, title, body, files, log=print):
+    st, rel = api(token, "GET", f"/repos/{slug}/releases/tags/{tag}")
+    if st == 200:
+        release = rel
+        log(f"Release {tag} 已存在，更新说明并替换同名资源")
+        api(token, "PATCH", f"/repos/{slug}/releases/{release['id']}", {"body": body, "name": title})
+    elif st == 404:
+        st, rel = api(token, "POST", f"/repos/{slug}/releases", {
+            "tag_name": tag,
+            "name": title,
+            "body": body,
+            "draft": False,
+            "prerelease": False,
+        })
+        if st != 201:
+            raise RuntimeError(f"创建 Release 失败: HTTP {st} {rel}")
+        release = rel
+    else:
+        raise RuntimeError(f"查询 Release 失败: HTTP {st} {rel}")
+    existing = {a["name"]: a["id"] for a in api(token, "GET", f"/repos/{slug}/releases/{release['id']}/assets?per_page=100")[1] or []}
+    for f in files:
+        f = Path(f)
+        name = f.name
+        if name in existing:
+            api(token, "DELETE", f"/repos/{slug}/releases/assets/{existing[name]}")
+        log(f"上传 {name} ({f.stat().st_size // 1024 // 1024} MB)...")
+        upload_asset(token, slug, release["id"], f, name)
+    return release
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--version", default="")
+    ap.add_argument("--iptv-src", default=str(ROOT / "iptv"))
+    ap.add_argument("--net-src", default=str(ROOT / "net"))
+    ap.add_argument("--key", default=os.environ.get("XIAOBU_SIGN_KEY", ""))
+    ap.add_argument("--out", default=str(ROOT / "dist"))
+    ap.add_argument("--repo", default=REPO_SLUG_DEFAULT)
+    ap.add_argument("--changelog", default="")
+    ap.add_argument("--changelog-file", default="")
+    ap.add_argument("--min-version", default="")
+    ap.add_argument("--installer", default="", help="单文件安装包路径(作为 Release 资源上传)")
+    ap.add_argument("--extra-file", action="append", default=[], help="额外上传文件，可多次指定")
+    ap.add_argument("--publish", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    iptv_src = Path(args.iptv_src)
+    net_src = Path(args.net_src)
+    changelog = args.changelog
+    if args.changelog_file:
+        changelog = Path(args.changelog_file).read_text(encoding="utf-8")
+    versions = {}
+    for pid, src in (("iptv", iptv_src), ("net", net_src)):
+        vf = src / PROJECTS[pid]["version_rel"]
+        if not vf.exists():
+            raise RuntimeError(f"缺少版本文件: {vf}")
+        versions[pid] = vf.read_text(encoding="utf-8").strip()
+    if not args.version:
+        args.version = versions["iptv"]
+    if not args.version:
+        raise RuntimeError("缺少 --version")
+    for pid, v in versions.items():
+        if v != args.version:
+            raise RuntimeError(f"{pid} VERSION={v} 与 --version={args.version} 不一致")
+    if not args.key:
+        raise RuntimeError("必须指定 Ed25519 私钥 --key（可用 XIAOBU_SIGN_KEY 环境变量）")
+
+    tag = "v" + args.version
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"构建版本 {args.version} -> {out}")
+
+    manifest = {
+        "schema": 1,
+        "release": tag,
+        "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "changelog": changelog,
+        "projects": {},
+    }
+    files = []
+    base_url = f"https://github.com/{args.repo}/releases/download/{tag}"
+    for pid, src in (("iptv", iptv_src), ("net", net_src)):
+        cfg = PROJECTS[pid]
+        p = {
+            "version": args.version,
+            "min_version": args.min_version,
+            "full_required": False,
+            "core": {},
+        }
+        for arch in ("aarch64", "x86_64"):
+            name = f"{pid}-core-{args.version}-{arch}.tar.gz"
+            fp = out / name
+            print(f"构建 {name} ...")
+            build_core_tar(src, cfg, args.version, fp)
+            p["core"][arch] = {
+                "url": f"{base_url}/{name}",
+                "sha256": sha256_file(fp),
+                "size": fp.stat().st_size,
+            }
+            files.append(fp)
+        asset_name = f"{pid}-assets-{args.version}.tar.gz"
+        asset_fp = out / asset_name
+        print(f"构建 {asset_name} ...")
+        built = build_assets_tar(src, cfg, args.version, asset_fp)
+        if built:
+            p["assets"] = {
+                "version": args.version,
+                "url": f"{base_url}/{asset_name}",
+                "sha256": sha256_file(asset_fp),
+                "size": asset_fp.stat().st_size,
+            }
+            files.append(asset_fp)
+        manifest["projects"][pid] = p
+
+    manifest_path = out / "latest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    sig_path = out / "latest.json.sig"
+    sign_manifest(manifest_path, sig_path, args.key)
+    files.extend([manifest_path, sig_path])
+
+    if args.installer:
+        inst = Path(args.installer)
+        if not inst.exists():
+            raise RuntimeError(f"单文件安装包不存在: {inst}")
+        dst = out / "istoreos-install-all.run"
+        if inst.resolve() != dst.resolve():
+            import shutil
+            shutil.copy2(inst, dst)
+        files.append(dst)
+    for ef in args.extra_file:
+        fp = Path(ef)
+        if not fp.exists():
+            raise RuntimeError(f"额外文件不存在: {fp}")
+        dst = out / fp.name
+        if fp.resolve() != dst.resolve():
+            import shutil
+            shutil.copy2(fp, dst)
+        files.append(dst)
+
+    print("构建完成:")
+    for f in files:
+        print(f"  {f.name}  {f.stat().st_size} bytes  sha256={sha256_file(f)[:16]}...")
+    if args.publish and not args.dry_run:
+        token = read_token()
+        body = changelog or f"版本 {args.version}"
+        publish_release(args.repo, token, tag, f"小布 IPTV + NET {args.version}", body, files)
+        print("Release 发布完成")
+    else:
+        print("未发布（未指定 --publish 或 dry-run）")
+
+
+if __name__ == "__main__":
+    main()

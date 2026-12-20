@@ -1,0 +1,425 @@
+#!/bin/sh /etc/rc.common
+# 小布的网络设置 - init 脚本(传统方式,不依赖 procd)
+# 架构: nginx 对外双栈(http 页面 1235 + 下载 8090) → 后端单个 uvicorn 只绑定 127.0.0.1 回环端口
+# 端口从 /etc/config/xiaobunet 读取(LuCI 可任意更改);回环端口被占用时自动向后避让,避免安装/启动失败
+# 端口隔离(下载端口只放行 /dl)由 nginx 层 location 拦截,后端不再做 request.url.port 判断
+
+START=90
+STOP=10
+EXTRA_COMMANDS="refresh_http_nginx"
+EXTRA_HELP="	refresh_http_nginx	重新生成并 reload 对外 http nginx(不重启后端)"
+
+APP_DIR=/usr/bin/xiaobu-net
+PID_DIR=/var/run
+# 后端 uvicorn(回环)pid
+UV_PID=$PID_DIR/xiaobu-net-uv.pid
+# 对外 http 双栈 nginx pid
+HTTP_NGINX_PID=$PID_DIR/xiaobu-http-nginx.pid
+# 端口转发 stream nginx pid(与既有 xiaobu-stream.conf 对应,单独管理)
+LOG=/var/log/xiaobu-net.log
+
+# 对外 http 双栈 nginx 配置(独立于 xiaobu-stream.conf,互不干扰)
+HTTP_NGINX_CONF=/etc/nginx/xiaobu-http.conf
+# 权威模板(占位符 __WEB_PORT__/__DL_PORT__/__BACKEND_PORT__ 启动时替换)
+NGINX_TEMPLATE=$APP_DIR/nginx.conf
+
+# 回环端口探测范围: 默认 12321, 被占用则自动 +1 直到 12400(避免与项目1的12320等冲突)
+LOOP_START=12321
+LOOP_END=12400
+
+get_port() {
+    port=$(uci get xiaobunet.config.port 2>/dev/null)
+    [ -z "$port" ] && port=1235
+    echo "$port"
+}
+
+get_dlport() {
+    dlport=$(uci get xiaobunet.config.download_port 2>/dev/null)
+    [ -z "$dlport" ] && dlport=8090
+    echo "$dlport"
+}
+
+# 探测第一个可用的回环端口(从 LOOP_START 开始, 占用则 +1)
+pick_loop_port() {
+    python3 - "$LOOP_START" "$LOOP_END" << 'PYEOF'
+import socket, sys
+start = int(sys.argv[1]); end = int(sys.argv[2])
+for p in range(start, end + 1):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", p))
+        print(p)
+        sys.exit(0)
+    except OSError:
+        pass
+    finally:
+        s.close()
+print(start)  # 全部被占则退回默认(极罕见)
+PYEOF
+}
+
+enabled() {
+    local e=$(uci get xiaobunet.config.enabled 2>/dev/null)
+    [ "$e" = "0" ] && return 1
+    return 0
+}
+
+# 解析 IPv6 监听地址: 返回 "[::]"(所有) 或 "[具体IPv6]", 由 ipv6_listen 配置决定
+# ipv6_listen 取值: all(默认) | wan | item:<id>(多IPv6条目) | 具体公网IPv6
+get_ipv6_listen() {
+    local v=$(uci get xiaobunet.config.ipv6_listen 2>/dev/null)
+    [ -z "$v" ] && v=none
+    case "$v" in
+        # 「默认(所有 IPv6)」已取消; 默认/旧 all 都不监听
+        "none"|"all"|"") echo ""; return 0 ;;
+        wan|item:*|*:*)
+            # 纯标准库解析(不导入 fastapi), 约 0.1s; 地址未就绪则不监听
+            local ip=$(python3 /usr/bin/xiaobu-net/app/ipv6_addr.py resolve "$v" 2>/dev/null)
+            [ -n "$ip" ] && echo "[$ip]" || echo ""
+            return 0 ;;
+        *) echo ""; return 0 ;;
+    esac
+}
+
+# 选中多IPv6条目时, 该地址的 80 也监听本页面(内容同 WEB_PORT)。
+# 选 wan/none、地址未就绪、或该地址已被 uhttpd(LuCI 首页)占用时, 不生成 80。
+get_ipv6_listen_80() {
+    local v=$(uci get xiaobunet.config.ipv6_listen 2>/dev/null)
+    case "$v" in item:*) ;; *) echo ""; return 0 ;; esac
+    local ip=$(python3 /usr/bin/xiaobu-net/app/ipv6_addr.py resolve "$v" 2>/dev/null)
+    [ -z "$ip" ] && { echo ""; return 0; }
+    local uhttp=$(uci get uhttpd.main.listen_http 2>/dev/null)
+    case "$uhttp" in
+        *"[$ip]:80"*|*"[::]:80"*) echo ""; return 0 ;;
+    esac
+    echo "[$ip]"
+}
+
+gen_http_conf() {
+    local port="$1" dlport="$2" backend="$3"
+    local webv6=$(get_ipv6_listen)
+    local webv80=$(get_ipv6_listen_80)
+    local tmp="${HTTP_NGINX_CONF}.tmp"
+    if [ -z "$webv6" ]; then
+        # 不监听 IPv6: 删除含 IPv6 监听占位符的行(只留 IPv4 0.0.0.0)
+        sed -e "/__WEB_IPV6__/d" -e "/__DL_IPV6__/d" -e "/__WEB_IPV6_80__/d" \
+            -e "s/__WEB_PORT__/$port/g" -e "s/__DL_PORT__/$dlport/g" \
+            -e "s/__BACKEND_PORT__/$backend/g" \
+            "$NGINX_TEMPLATE" > "$tmp"
+    else
+        sed -e "s/__WEB_PORT__/$port/g" -e "s/__DL_PORT__/$dlport/g" \
+            -e "s/__WEB_IPV6__/$webv6/g" -e "s/__DL_IPV6__/$webv6/g" \
+            -e "s/__BACKEND_PORT__/$backend/g" \
+            "$NGINX_TEMPLATE" > "$tmp"
+        if [ -z "$webv80" ]; then
+            sed -i "/__WEB_IPV6_80__/d" "$tmp"
+        else
+            sed -i "s/__WEB_IPV6_80__/$webv80/g" "$tmp"
+        fi
+    fi
+    mv "$tmp" "$HTTP_NGINX_CONF"
+}
+
+start_http_nginx() {
+    local port="$1" dlport="$2" backend="$3"
+    if [ ! -f "$NGINX_TEMPLATE" ]; then
+        echo "  Warning: 缺少 nginx 模板 $NGINX_TEMPLATE, 跳过 http nginx"
+        return 0
+    fi
+    gen_http_conf "$port" "$dlport" "$backend"
+    if [ -f "$HTTP_NGINX_PID" ] && kill -0 "$(cat $HTTP_NGINX_PID 2>/dev/null)" 2>/dev/null; then
+        echo "  http nginx already running"
+    else
+        # 修复(2026-08-23): 启动前先按命令行杀残留的旧 http-nginx master(不依赖可能失效的 PID 文件),
+        # 否则旧进程仍占 1235/8090 时新实例 bind() 失败(Address in use), 整个 http nginx 起不来(连 1235 页面都没了)。
+        for p in $(ps w | grep "$HTTP_NGINX_CONF" | grep -v grep | awk '{print $1}'); do
+            kill -9 $p 2>/dev/null
+        done
+        rm -f "$HTTP_NGINX_PID"
+        sleep 1
+        nginx -c "$HTTP_NGINX_CONF" >> "$LOG" 2>&1
+        sleep 1
+        echo "  http nginx started (${port}/${dlport}, v6=$(get_ipv6_listen) v80=$(get_ipv6_listen_80) -> 127.0.0.1:$backend)"
+    fi
+}
+
+# 整体重启 http nginx(保留原后端回环端口): reload 失败(如换前缀时新地址还没绑上)时兜底
+restart_http_nginx() {
+    local backend="$1"
+    [ -z "$backend" ] && backend=$(pick_loop_port)
+    stop_http_nginx
+    # 按命令行兜底清理残留(conf 无效时 nginx -s stop 可能发不出信号)
+    for p in $(ps w | grep "$HTTP_NGINX_CONF" | grep -v grep | awk '{print $1}'); do
+        kill -9 $p 2>/dev/null
+    done
+    sleep 1
+    start_http_nginx "$(get_port)" "$(get_dlport)" "$backend"
+}
+
+# 只重新生成配置并 reload(不重启后端), 供 watchdog 跟随条目地址/前缀变化
+refresh_http_nginx() {
+    [ -f "$NGINX_TEMPLATE" ] || return 1
+    local backend=$(sed -n 's/.*proxy_pass http:\/\/127\.0\.0\.1:\([0-9]*\).*/\1/p' "$HTTP_NGINX_CONF" 2>/dev/null | head -1)
+    [ -z "$backend" ] && backend=$(pick_loop_port)
+    gen_http_conf "$(get_port)" "$(get_dlport)" "$backend"
+    if [ -f "$HTTP_NGINX_PID" ] && kill -0 "$(cat $HTTP_NGINX_PID 2>/dev/null)" 2>/dev/null; then
+        if ! nginx -t -c "$HTTP_NGINX_CONF" >/dev/null 2>&1; then
+            echo "  http nginx 配置校验失败, 整体重启"
+            restart_http_nginx "$backend"
+            return 0
+        fi
+        nginx -s reload -c "$HTTP_NGINX_CONF" >/dev/null 2>&1
+        sleep 1
+        # 校验 reload 是否真的生效(换前缀时新地址可能尚未绑定, reload 会静默失败)
+        local v6=$(get_ipv6_listen)
+        v6=${v6#[}; v6=${v6%]}
+        if [ -n "$v6" ] && ! netstat -lnt 2>/dev/null | grep -q "$v6:$(get_port)"; then
+            echo "  http nginx reload 未生效($v6 未监听), 整体重启"
+            restart_http_nginx "$backend"
+            return 0
+        fi
+        echo "  http nginx reloaded (v6=$(get_ipv6_listen) v80=$(get_ipv6_listen_80))"
+    else
+        start_http_nginx "$(get_port)" "$(get_dlport)" "$backend"
+    fi
+}
+
+stop_http_nginx() {
+    local pid="$(cat $HTTP_NGINX_PID 2>/dev/null)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        nginx -s stop -c "$HTTP_NGINX_CONF" >> "$LOG" 2>&1
+        sleep 1
+    fi
+    rm -f "$HTTP_NGINX_PID"
+}
+
+start() {
+    enabled || { echo "xiaobu-net 未启用(enabled=0), 跳过"; return 0; }
+    # 系统 nginx 可能被禁用(不会创建 /var/lib/nginx), 项目自己保证运行目录存在,
+    # 否则 http/反代/端口转发 nginx 启动时报 mkdir() "/var/lib/nginx/body" failed。
+    # /var/log/nginx 是 nginx 默认 access_log 路径, 系统 nginx 的 init 也会建。
+    # /var 是 tmpfs, 每次开机由本脚本重建。
+    mkdir -p /var/lib/nginx /var/log/nginx
+    local port=$(get_port)
+    local dlport=$(get_dlport)
+    echo "Starting 小布的网络设置 on port $port (对外双栈), download port $dlport"
+    cd "$APP_DIR" || return 1
+
+    # 1. 探测可用的后端回环端口(被占用自动避让, 保证安装/启动不失败)
+    local backend
+    backend=$(pick_loop_port)
+    echo "  后端回环端口选定: 127.0.0.1:$backend"
+
+    # 2. 生成对外 http 双栈 nginx 配置并启动(IPv4+IPv6 都收, 端口隔离在 nginx 层)
+    start_http_nginx "$port" "$dlport" "$backend"
+
+    # 3. 单 uvicorn 绑定回环端口(外网无法直接访问, 由 nginx 统一转发)
+    if [ -f "$UV_PID" ] && kill -0 "$(cat $UV_PID 2>/dev/null)" 2>/dev/null; then
+        echo "  uvicorn already running"
+    else
+        python3 -m uvicorn app.main:app --host 127.0.0.1 --port "$backend" >> "$LOG" 2>&1 &
+        echo $! > "$UV_PID"
+        echo "  uvicorn started on 127.0.0.1:$backend (pid $(cat $UV_PID))"
+    fi
+    sleep 1
+    echo "Started: 对外 $port(页面)/$dlport(下载) -> 后端 127.0.0.1:$backend"
+
+    # 4. 延迟重新应用反向代理(2026-10-18 修复: 重启后反代 nginx 未重新 apply,
+    #    域名 443 无人监听, 公网访问 ERR_CONNECTION_REFUSED)
+    #    必须等 lan PD 前缀下发完成, 否则监听地址还是旧前缀。
+    apply_reverse_proxy_async "$backend"
+
+    # 5. 拉起端口转发 stream nginx(重启后不拉会导致端口转发全部失效)
+    start_portfwd_nginx
+
+    # 6. 反向代理 nginx 由 apply_reverse_proxy_async() 负责拉起
+    #    (2026-10-23: 不在此处直接 start_rp_nginx —— 它会和 apply 流程的 kill+start 竞争 443,
+    #     导致 bind 失败后进程被杀却起不来, 表现为反代域名突然 502/连接被拒)
+    #    start_rp_nginx 函数保留, 供手动兜底或 stop 侧对称使用
+}
+
+# 后台延迟应用反向代理: 等 IPv6 前缀就绪最多 60 次(每次 10s);
+# 然后反复尝试 apply, 失败则每 10s 重试, 最多 100 次(约 1000s), 成功即停。
+# 背景: 启动时 uhttpd 可能仍占着某条 IPv6 的 443, 导致 nginx -t 失败;
+# 等 uhttpd 让出端口后必须能自动补上, 否则 443 无人监听, 公网 ERR_CONNECTION_REFUSED。
+apply_reverse_proxy_async() {
+    local backend="$1"
+    (
+        sleep 10
+        local i=0
+        while [ "$i" -lt 60 ]; do
+            local lan=$(uci get network.lan.device 2>/dev/null)
+            [ -z "$lan" ] && lan=$(uci get network.lan.ifname 2>/dev/null)
+            [ -z "$lan" ] && lan=br-lan
+            if _ui_access_ready && ip -6 addr show dev "$lan" 2>/dev/null | grep -qE 'inet6 (2[0-9a-f]|3[0-9a-f])'; then
+                break
+            fi
+            i=$((i + 1))
+            sleep 10
+        done
+        local tries=0
+        local ok=0
+        while [ "$tries" -lt 100 ]; do
+            tries=$((tries + 1))
+            local resp=$(curl -s -X POST --max-time 30 "http://127.0.0.1:$backend/api/rp/apply" 2>/dev/null)
+            case "$resp" in
+                *\"success\":true*)
+                    ok=1
+                    break
+                    ;;
+            esac
+            sleep 10
+        done
+        if [ "$ok" = "1" ]; then
+            echo "  reverse proxy applied on boot (prefix_retries=$i, apply_tries=$tries)" >> "$LOG"
+        else
+            echo "  reverse proxy apply FAILED after $tries tries (prefix_retries=$i)" >> "$LOG"
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+# 端口转发 stream nginx: 启动/确保运行(重启后必须拉起, 否则所有端口转发静默失效)
+# 背景(2026-10-23): init.d 原 start() 只拉 http nginx + uvicorn,
+#   xiaobu-stream nginx 从未被拉起, 重启后端口转发列表里的域名全部 ERR_CONNECTION_REFUSED。
+STREAM_CONF=/etc/nginx/xiaobu-stream.conf
+STREAM_PID=$PID_DIR/xiaobu-portfwd-nginx.pid
+RP_NGINX_CONF=/etc/nginx/xiaobu-rp.conf
+RP_NGINX_PID=$PID_DIR/xiaobu-rp-nginx.pid
+
+_nginx_running() {
+    # $1 = conf 路径; 按命令行精确匹配
+    ps w 2>/dev/null | grep "$1" | grep -v grep >/dev/null 2>&1
+}
+
+_ui_access_ready() {
+    # ui_access 已把 uhttpd 收窄到具体 IPv6(不再是 [::]), 说明 80/443 已空出。
+    # 地址未下发时 uhttpd 还是 [::], 此时不能启动 stream/rp, 否则 bind 失败。
+    local lh lhttps
+    lh=$(uci get uhttpd.main.listen_http 2>/dev/null)
+    lhttps=$(uci get uhttpd.main.listen_https 2>/dev/null)
+    case "$lh" in *"[::]"*) return 1 ;; esac
+    case "$lhttps" in *"[::]"*) return 1 ;; esac
+    case "$lh" in *"["*"]"*) return 0 ;; esac
+    return 1
+}
+
+start_portfwd_nginx() {
+    if _nginx_running "$STREAM_CONF"; then
+        echo "  portfwd nginx already running"
+        return 0
+    fi
+    if ! _ui_access_ready; then
+        echo "  portfwd nginx: 等待 ui_access 空出 IPv6 80/443 后再启动" >> "$LOG"
+        return 1
+    fi
+    if [ ! -f "$STREAM_CONF" ]; then
+        echo "  Warning: 缺少 $STREAM_CONF, 跳过端口转发 nginx" >> "$LOG"
+        return 0
+    fi
+    if ! nginx -t -c "$STREAM_CONF" >/dev/null 2>&1; then
+        echo "  Error: $STREAM_CONF 配置校验失败, 跳过启动" >> "$LOG"
+        return 1
+    fi
+    nginx -c "$STREAM_CONF" </dev/null >>"$LOG" 2>&1
+    sleep 2
+    if _nginx_running "$STREAM_CONF"; then
+        echo "  portfwd nginx started (pid $(cat $STREAM_PID 2>/dev/null))"
+        return 0
+    fi
+    nginx -c "$STREAM_CONF" </dev/null >>"$LOG" 2>&1
+    sleep 2
+    if _nginx_running "$STREAM_CONF"; then
+        echo "  portfwd nginx started on retry"
+        return 0
+    fi
+    echo "  Error: portfwd nginx 启动失败, 详情见 $LOG" >> "$LOG"
+    return 1
+}
+
+start_rp_nginx() {
+    if _nginx_running "$RP_NGINX_CONF"; then
+        echo "  reverse proxy nginx already running"
+        return 0
+    fi
+    if ! _ui_access_ready; then
+        echo "  reverse proxy nginx: 等待 ui_access 空出 IPv6 80/443 后再启动" >> "$LOG"
+        return 1
+    fi
+    if [ ! -f "$RP_NGINX_CONF" ]; then
+        echo "  Warning: 缺少 $RP_NGINX_CONF, 跳过反代 nginx" >> "$LOG"
+        return 0
+    fi
+    if ! nginx -t -c "$RP_NGINX_CONF" >/dev/null 2>&1; then
+        echo "  Error: $RP_NGINX_CONF 配置校验失败(可能证书/前缀未就绪)" >> "$LOG"
+        return 1
+    fi
+    nginx -c "$RP_NGINX_CONF" </dev/null >>"$LOG" 2>&1
+    sleep 2
+    if _nginx_running "$RP_NGINX_CONF"; then
+        echo "  reverse proxy nginx started (pid $(cat $RP_NGINX_PID 2>/dev/null))"
+        return 0
+    fi
+    echo "  Error: reverse proxy nginx 启动失败, 详情见 $LOG" >> "$LOG"
+    return 1
+}
+
+stop_portfwd_nginx() {
+    if _nginx_running "$STREAM_CONF"; then
+        nginx -s stop -c "$STREAM_CONF" >>"$LOG" 2>&1
+        sleep 1
+        for p in $(ps w 2>/dev/null | grep "$STREAM_CONF" | grep -v grep | awk '{print $1}'); do
+            kill -9 "$p" 2>/dev/null
+        done
+        rm -f "$STREAM_PID"
+        echo "  portfwd nginx stopped"
+    fi
+}
+
+stop_rp_nginx() {
+    if _nginx_running "$RP_NGINX_CONF"; then
+        nginx -s stop -c "$RP_NGINX_CONF" >>"$LOG" 2>&1
+        sleep 1
+        for p in $(ps w 2>/dev/null | grep "$RP_NGINX_CONF" | grep -v grep | awk '{print $1}'); do
+            kill -9 "$p" 2>/dev/null
+        done
+        rm -f "$RP_NGINX_PID"
+        echo "  reverse proxy nginx stopped"
+    fi
+}
+
+stop() {
+    echo "Stopping 小布的网络设置..."
+    # 停对外 http nginx
+    stop_http_nginx
+    # 停端口转发 stream nginx
+    stop_portfwd_nginx
+    # 停反向代理 nginx
+    stop_rp_nginx
+    # 停后端 uvicorn
+    if [ -f "$UV_PID" ]; then
+        kill "$(cat $UV_PID 2>/dev/null)" 2>/dev/null
+        rm -f "$UV_PID"
+    fi
+    # 兜底: 只杀掉本项目回环 uvicorn(精确按 cwd 属于 /usr/bin/xiaobu-net, 不误杀 iptv-server)
+    for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+        if tr "\0" " " < /proc/$pid/cmdline 2>/dev/null | grep -q "uvicorn.*--host 127.0.0.1"; then
+            cwd=$(ls -l /proc/$pid/cwd 2>/dev/null | awk '{print $NF}')
+            case "$cwd" in
+                */xiaobu-net) kill "$pid" 2>/dev/null ;;
+            esac
+        fi
+    done
+    echo "Stopped"
+}
+
+restart() {
+    stop
+    sleep 1
+    start
+}
+
+reload() {
+    restart
+}
+

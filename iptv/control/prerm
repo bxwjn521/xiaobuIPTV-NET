@@ -1,0 +1,45 @@
+#!/bin/sh
+# Pre-remove script for iptv-server
+# opkg 卸载前执行：停止本项目服务与进程
+# 接管类依赖(igmpproxy/udpxy)按来源处理：
+#   - 本 ipk 安装的(project_installed) → 随本项目一起卸载, 不恢复系统管理
+#   - 系统原有的(pre_installed)       → 恢复系统管理(enable + start)
+
+echo "[iptv-server] 卸载前准备：停止服务并处理依赖归属..."
+
+# 1. 停止本项目 iptv-server 服务
+if [ -f /etc/init.d/iptv-server ]; then
+	/etc/init.d/iptv-server stop >/dev/null 2>&1
+fi
+
+# 2. 停止本项目独立 nginx(端口映射)
+if [ -f /run/iptv-server-nginx.pid ]; then
+	pid=$(cat /run/iptv-server-nginx.pid 2>/dev/null)
+	[ -n "$pid" ] && kill "$pid" 2>/dev/null
+	rm -f /run/iptv-server-nginx.pid
+fi
+
+# 3. 停掉本项目的 udpxy 进程(释放端口); igmpproxy 本次不装, 不处理
+# 注意: BusyBox 无 pkill, 用遍历 /proc 按命令行特征精确杀
+_kill_udpxy() {
+    for _udpxy_pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+        if tr "\0" " " < /proc/$_udpxy_pid/cmdline 2>/dev/null | grep -q "udpxy"; then
+            kill "$_udpxy_pid" 2>/dev/null
+        fi
+    done
+}
+_kill_udpxy
+
+# 4. 读取依赖来源标记(本 ipk 安装时记录)
+DEP_MARK_FILE=/etc/iptv-server/managed-deps.json
+dep_origin() {
+	# 返回指定依赖的来源: project_installed / pre_installed / unknown
+	[ -f "$DEP_MARK_FILE" ] || { echo "unknown"; return; }
+	# 简单解析 JSON 键值: "igmpproxy": "pre_installed"
+	sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([a-z_]*\)\".*/\1/p" "$DEP_MARK_FILE" | head -1
+}
+
+# 5. 接管类依赖(udpxy)归属处理统一放到 postrm 执行（此时程序本体已删、标记仍保留），
+#    这里只停进程，不恢复/不删除，避免与 postrm 重复或误恢复本项目安装的 udpxy。
+echo "[iptv-server] 服务已停止, udpxy 归属将在 postrm 处理"
+exit 0
