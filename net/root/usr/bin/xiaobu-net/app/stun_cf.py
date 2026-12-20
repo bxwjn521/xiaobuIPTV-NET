@@ -238,15 +238,31 @@ def _worker_js():
     }
     const clientIp = request.headers.get("CF-Connecting-IP") || "";
     const isV6 = clientIp.indexOf(":") !== -1;
-    const scheme = cfg.scheme === "https" ? "https" : "http";
-    let location;
+    let targetScheme = cfg.scheme === "https" ? "https" : "http";
+    let targetHost = cfg.ipv4_host || cfg.target_host;
+    let targetPort = cfg.port;
     if (isV6 && cfg.ipv6_host) {
-      const v6scheme = cfg.ipv6_scheme === "https" ? "https" : "http";
-      location = v6scheme + "://" + cfg.ipv6_host + (cfg.ipv6_port ? ":" + cfg.ipv6_port : "") + url.pathname + url.search;
-    } else {
-      const targetHost = cfg.ipv4_host || cfg.target_host;
-      location = scheme + "://" + targetHost + ":" + cfg.port + url.pathname + url.search;
+      targetScheme = cfg.ipv6_scheme === "https" ? "https" : "http";
+      targetHost = cfg.ipv6_host;
+      targetPort = Number(cfg.ipv6_port) || 0;
     }
+    // 仅 zashboard 设置页入口(链接显式带 secret 或 zashboard=1)注入本次打洞的协议/域名/端口,
+    // 让面板无需写死随机端口; 其它规则、API 与旧链接保持原样
+    const pathname = url.pathname;
+    const lowerPath = pathname.toLowerCase();
+    const isZashboardEntry = (lowerPath === "/ui/zashboard" || lowerPath === "/ui/zashboard/" || lowerPath === "/ui/zashboard/index.html")
+      && (url.searchParams.has("secret") || url.searchParams.has("zashboard"));
+    let search = url.search;
+    if (isZashboardEntry) {
+      const q = new URLSearchParams(url.search);
+      q.delete("zashboard");
+      q.set("protocol", targetScheme);
+      q.set("hostname", targetHost);
+      q.set("port", String(targetPort || (targetScheme === "https" ? 443 : 80)));
+      search = "?" + q.toString();
+    }
+    const hostPart = targetHost + (targetPort ? ":" + targetPort : "");
+    const location = targetScheme + "://" + hostPart + pathname + search;
     return new Response(null, {
       status: 302,
       headers: { "Location": location, "Cache-Control": "no-store" }
