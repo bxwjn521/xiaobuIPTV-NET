@@ -52,18 +52,11 @@ function _updRender(html){
 
 function _updCurrentView(){
   var cur = (_updLastStatus && _updLastStatus.current_version) || (_updCheckData && _updCheckData.current_version) || '-';
-  var auto = '-';
-  if(_updLastStatus){
-    auto = _updLastStatus.auto_upgrade
-      ? ('已开启（每 ' + (_updLastStatus.interval_hours||6) + ' 小时静默检查升级）')
-      : '已关闭';
-  }
   var h = '';
   h += '<div class="upd-row"><span class="upd-label">当前版本</span><span class="upd-val">'+_e(cur)+'</span></div>';
   if(_updCheckData && _updCheckData.latest_version){
     h += '<div class="upd-row"><span class="upd-label">最新版本</span><span class="upd-val">'+_e(_updCheckData.latest_version)+'</span></div>';
   }
-  if(auto !== '-') h += '<div class="upd-row"><span class="upd-label">后台自动升级</span><span class="upd-val">'+_e(auto)+'</span></div>';
   return h;
 }
 
@@ -80,10 +73,6 @@ function _updRenderCheck(data){
   h += '<div class="upd-row"><span class="upd-label">当前版本</span><span class="upd-val">'+_e(cur)+'</span></div>';
   h += '<div class="upd-row"><span class="upd-label">最新版本</span><span class="upd-val">'+_e(latest)+'</span></div>';
   var st=_updLastStatus;
-  if(st){
-    var auto = st.auto_upgrade ? ('已开启（每 ' + (st.interval_hours||6) + ' 小时静默检查升级）') : '已关闭';
-    h += '<div class="upd-row"><span class="upd-label">后台自动升级</span><span class="upd-val">'+_e(auto)+'</span></div>';
-  }
   if(st && (st.state === 'success' || st.state === 'failed') && st.finished_at){
     var lastTxt = st.state === 'success' ? ('成功 ' + (st.from_version||'') + ' → ' + (st.to_version||'')) : ('失败：' + (st.error || st.message || ''));
     h += '<div class="upd-row"><span class="upd-label">上次'+(st.mode==='auto'?'自动':'')+'升级</span><span class="upd-val" style="color:'+(st.state==='success'?'#389e0d':'#cf1322')+'">'+_e(lastTxt)+'（'+_e(_updFmtTime(st.finished_at))+'）</span></div>';
@@ -154,14 +143,63 @@ function _updRenderStatus(st){
   if(btnCheck) btnCheck.disabled = _updBusy || !!st.active;
 }
 
+function _updRenderLoading(msg){
+  _updRender('<div class="upd-status" style="padding:16px 0;text-align:center;color:#666">⏳ '+_e(msg||'正在检查更新...')+'</div>');
+}
+
 function openUpdateModal(){
   var m = _updEl('updateModal');
   if(!m) return;
   m.classList.add('active');
   _updModalOpen = true;
   _updPollFails = 0;
-  _updRenderIdle('正在获取版本信息...');
-  updateRefreshStatus(true);
+  _updCheckData = null;
+  _updLastStatus = null;
+  _updBusy = true;
+  var btnStart = _updEl('updStartBtn');
+  if(btnStart){ btnStart.style.display = 'none'; btnStart.disabled = true; }
+  var btnCheck = _updEl('updCheckBtn');
+  if(btnCheck) btnCheck.disabled = true;
+  _updRenderLoading('正在检查更新...');
+  _updInitFromOpen();
+}
+
+async function _updInitFromOpen(){
+  try{
+    var pStatus = _updFetchJson('/api/update/status?t='+Date.now()).catch(function(){ return null; });
+    var pCheck = _updFetchJson('/api/update/check?t='+Date.now()).catch(function(e){ return {__error: e}; });
+    var res = await Promise.all([pStatus, pCheck]);
+    if(!_updModalOpen) return;
+    var statusResp = res[0], checkResp = res[1];
+    var statusData = (statusResp && statusResp.success && statusResp.data) ? statusResp.data : null;
+    if(statusData) _updLastStatus = statusData;
+    var active = !!(statusData && statusData.active) || !!(checkResp && checkResp.data && checkResp.data.active);
+    if(active){
+      _updBusy = false;
+      await updateRefreshStatus(false);
+      return;
+    }
+    if(checkResp && checkResp.success && checkResp.data){
+      _updCheckData = checkResp.data;
+      _updBusy = false;
+      _updRenderCheck(checkResp.data);
+      var btnCheck2 = _updEl('updCheckBtn'); if(btnCheck2) btnCheck2.disabled = false;
+      var btnStart2 = _updEl('updStartBtn');
+      if(btnStart2 && checkResp.data.has_update && !checkResp.data.blocked) btnStart2.disabled = false;
+    }else{
+      _updBusy = false;
+      var emsg = '';
+      if(checkResp && checkResp.__error) emsg = checkResp.__error.message || String(checkResp.__error);
+      else if(checkResp && checkResp.message) emsg = checkResp.message;
+      _updRenderIdle(emsg || '检查更新失败', false);
+      var btnCheck3 = _updEl('updCheckBtn'); if(btnCheck3) btnCheck3.disabled = false;
+    }
+  }catch(e){
+    if(!_updModalOpen) return;
+    _updBusy = false;
+    _updRenderIdle('检查更新失败：'+(e.message||e), false);
+    var btnCheck4 = _updEl('updCheckBtn'); if(btnCheck4) btnCheck4.disabled = false;
+  }
 }
 
 function closeUpdateModal(){
