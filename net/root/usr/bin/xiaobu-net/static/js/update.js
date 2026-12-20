@@ -286,8 +286,16 @@ async function updateDoCheck(fromStatus){
 async function updateDoStart(){
   if(_updBusy) return;
   _updBusy = true;
-  var btnStart = _updEl('updStartBtn'); if(btnStart){ btnStart.disabled = true; }
+  var btnStart = _updEl('updStartBtn'); if(btnStart){ btnStart.disabled = true; btnStart.style.display = 'none'; }
   var btnCheck = _updEl('updCheckBtn'); if(btnCheck) btnCheck.disabled = true;
+  // 点击后立即渲染启动中状态，不等待后端检查/启动完成
+  var cur = (_updCheckData && _updCheckData.current_version) || (_updLastStatus && _updLastStatus.current_version) || '';
+  var latest = (_updCheckData && _updCheckData.latest_version) || '';
+  _updRenderStatus({
+    state: 'checking', active: true, progress: 0, mode: 'manual',
+    message: '正在启动升级...',
+    current_version: cur, from_version: cur, to_version: latest
+  });
   try{
     var d = await _updFetchJson('/api/update/start', {method:'POST'});
     if(d && d.success){
@@ -295,10 +303,14 @@ async function updateDoStart(){
     }else{
       _updBusy = false;
       _updRenderIdle((d && d.message) || '启动升级失败', false);
+      var btnStart2 = _updEl('updStartBtn'); if(btnStart2 && _updCheckData && _updCheckData.has_update && !_updCheckData.blocked){ btnStart2.style.display = ''; btnStart2.disabled = false; }
+      var btnCheck2 = _updEl('updCheckBtn'); if(btnCheck2) btnCheck2.disabled = false;
     }
   }catch(e){
     _updBusy = false;
     _updRenderIdle('启动升级失败：'+(e.message||e), false);
+    var btnStart3 = _updEl('updStartBtn'); if(btnStart3 && _updCheckData && _updCheckData.has_update && !_updCheckData.blocked){ btnStart3.style.display = ''; btnStart3.disabled = false; }
+    var btnCheck3 = _updEl('updCheckBtn'); if(btnCheck3) btnCheck3.disabled = false;
   }
 }
 
