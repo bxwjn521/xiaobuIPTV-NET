@@ -17,8 +17,8 @@
 
 | 设备系统 | 下载文件 |
 |---|---|
-| **X86 / X86_64 系统** | [小布IPTV-NET完整安装包-X86.run](https://github.com/bxwjn521/xiaobuIPTV-NET/releases/latest/download/小布IPTV-NET完整安装包-X86.run) |
-| **ARM / ARM64（aarch64）系统** | [小布IPTV-NET完整安装包-ARM.run](https://github.com/bxwjn521/xiaobuIPTV-NET/releases/latest/download/小布IPTV-NET完整安装包-ARM.run) |
+| **X86 / X86_64 系统** | [xiaobu-IPTV-NET-X86_64-full-installer.run](https://github.com/bxwjn521/xiaobuIPTV-NET/releases/latest/download/xiaobu-IPTV-NET-X86_64-full-installer.run) |
+| **ARM / ARM64（aarch64）系统** | [xiaobu-IPTV-NET-ARM64-full-installer.run](https://github.com/bxwjn521/xiaobuIPTV-NET/releases/latest/download/xiaobu-IPTV-NET-ARM64-full-installer.run) |
 
 单文件安装包包含：
 
@@ -31,22 +31,22 @@
 
 ### 安装步骤
 
-1. 按设备系统下载 `小布IPTV-NET完整安装包-X86.run` 或 `小布IPTV-NET完整安装包-ARM.run`，上传到路由器的 `/tmp/` 目录
+1. 按设备系统下载 `xiaobu-IPTV-NET-X86_64-full-installer.run` 或 `xiaobu-IPTV-NET-ARM64-full-installer.run`，上传到路由器的 `/tmp/` 目录
 2. 通过 SSH 登录路由器执行（按实际下载的文件名）：
 
 ```bash
 cd /tmp
-sh 小布IPTV-NET完整安装包-X86.run    # X86 设备
+sh xiaobu-IPTV-NET-X86_64-full-installer.run    # X86 设备
 # 或
-sh 小布IPTV-NET完整安装包-ARM.run    # ARM 设备
+sh xiaobu-IPTV-NET-ARM64-full-installer.run    # ARM 设备
 ```
 
 也支持指定安装模式：
 
 ```bash
-sh 小布IPTV-NET完整安装包-X86.run 1   # 全部安装（IPTV + NET）
-sh 小布IPTV-NET完整安装包-X86.run 2   # 只安装 IPTV
-sh 小布IPTV-NET完整安装包-X86.run 3   # 只安装 NET
+sh xiaobu-IPTV-NET-X86_64-full-installer.run 1   # 全部安装（IPTV + NET）
+sh xiaobu-IPTV-NET-X86_64-full-installer.run 2   # 只安装 IPTV
+sh xiaobu-IPTV-NET-X86_64-full-installer.run 3   # 只安装 NET
 ```
 
 安装完成后访问：
@@ -74,8 +74,8 @@ sh 小布IPTV-NET完整安装包-X86.run 3   # 只安装 NET
 
 - `*-core-<版本>-X86_64.tar.gz` / `*-core-<版本>-ARM64.tar.gz`：程序核心更新包（体积小，用于日常在线升级）
 - `*-assets-<版本>.tar.gz`：大文件静态资源包（`static/不要动`、`static/wg`，仅版本变化时更新）
-- `小布IPTV-NET完整安装包-X86.run`：X86 系统完整单文件安装包（全新安装 / 完整重装）
-- `小布IPTV-NET完整安装包-ARM.run`：ARM 系统完整单文件安装包（全新安装 / 完整重装）
+- `xiaobu-IPTV-NET-X86_64-full-installer.run`：X86 系统完整单文件安装包（全新安装 / 完整重装）
+- `xiaobu-IPTV-NET-ARM64-full-installer.run`：ARM 系统完整单文件安装包（全新安装 / 完整重装）
 - `latest.json` + `latest.json.sig`：版本清单与 Ed25519 签名，路由器更新前会校验签名和 SHA256
 
 如果新版本需要更新底层依赖（更新清单中 `full_required=true`），不会静默强制升级，会提示下载完整单文件安装包。
@@ -112,8 +112,8 @@ python3 tools/build_release.py \
   --key /path/to/private_ed25519.pem \
   --out dist \
   --changelog "本次更新内容" \
-  --installer /path/to/小布IPTV-NET完整安装包-X86.run \
-  --installer /path/to/小布IPTV-NET完整安装包-ARM.run \
+  --installer /path/to/xiaobu-IPTV-NET-X86_64-full-installer.run \
+  --installer /path/to/xiaobu-IPTV-NET-ARM64-full-installer.run \
   --publish
 ```
 
