@@ -13,35 +13,40 @@
 
 ## 一、初次安装（单文件安装包）
 
-单文件安装包**不放在源码文件树里**（约 1.1GB，超过 GitHub 单文件 100MB 限制），放在本仓库的 **Releases** 下载区：
+单文件安装包**不放在源码文件树里**（每个约 600MB，超过 GitHub 单文件 100MB 限制），放在本仓库的 **Releases** 下载区，按你的设备系统选择：
 
-👉 [前往 Releases 下载 `istoreos-install-all.run`](https://github.com/bxwjn521/xiaobuIPTV-NET/releases/latest/download/istoreos-install-all.run)
+| 设备系统 | 下载文件 |
+|---|---|
+| **X86 / X86_64 系统** | [小布IPTV-NET完整安装包-X86.run](https://github.com/bxwjn521/xiaobuIPTV-NET/releases/latest/download/小布IPTV-NET完整安装包-X86.run) |
+| **ARM / ARM64（aarch64）系统** | [小布IPTV-NET完整安装包-ARM.run](https://github.com/bxwjn521/xiaobuIPTV-NET/releases/latest/download/小布IPTV-NET完整安装包-ARM.run) |
 
-这个单文件安装包包含：
+单文件安装包包含：
 
 - 项目1 IPTV 管理系统完整程序
 - 项目2 小布的网络设置完整程序
-- 双架构（x86_64 / aarch64）安装包
+- 对应架构的安装包
 - 大体积静态资源（项目1 `static/不要动`、项目2 `static/wg`）
 - 离线 Python 依赖、JRE、apktool、opkg 离线包等
 - **断网也可以完成安装**
 
 ### 安装步骤
 
-1. 把下载的 `istoreos-install-all.run` 上传到路由器的 `/tmp/` 目录
-2. 通过 SSH 登录路由器执行：
+1. 按设备系统下载 `小布IPTV-NET完整安装包-X86.run` 或 `小布IPTV-NET完整安装包-ARM.run`，上传到路由器的 `/tmp/` 目录
+2. 通过 SSH 登录路由器执行（按实际下载的文件名）：
 
 ```bash
 cd /tmp
-sh istoreos-install-all.run
+sh 小布IPTV-NET完整安装包-X86.run    # X86 设备
+# 或
+sh 小布IPTV-NET完整安装包-ARM.run    # ARM 设备
 ```
 
 也支持指定安装模式：
 
 ```bash
-sh istoreos-install-all.run 1   # 全部安装（IPTV + NET）
-sh istoreos-install-all.run 2   # 只安装 IPTV
-sh istoreos-install-all.run 3   # 只安装 NET
+sh 小布IPTV-NET完整安装包-X86.run 1   # 全部安装（IPTV + NET）
+sh 小布IPTV-NET完整安装包-X86.run 2   # 只安装 IPTV
+sh 小布IPTV-NET完整安装包-X86.run 3   # 只安装 NET
 ```
 
 安装完成后访问：
@@ -67,9 +72,10 @@ sh istoreos-install-all.run 3   # 只安装 NET
 
 ### 更新包说明
 
-- `*-core-<版本>-<架构>.tar.gz`：程序核心更新包（体积小，用于日常在线升级）
+- `*-core-<版本>-X86_64.tar.gz` / `*-core-<版本>-ARM64.tar.gz`：程序核心更新包（体积小，用于日常在线升级）
 - `*-assets-<版本>.tar.gz`：大文件静态资源包（`static/不要动`、`static/wg`，仅版本变化时更新）
-- `istoreos-install-all.run`：完整单文件安装包（全新安装 / 完整重装）
+- `小布IPTV-NET完整安装包-X86.run`：X86 系统完整单文件安装包（全新安装 / 完整重装）
+- `小布IPTV-NET完整安装包-ARM.run`：ARM 系统完整单文件安装包（全新安装 / 完整重装）
 - `latest.json` + `latest.json.sig`：版本清单与 Ed25519 签名，路由器更新前会校验签名和 SHA256
 
 如果新版本需要更新底层依赖（更新清单中 `full_required=true`），不会静默强制升级，会提示下载完整单文件安装包。
@@ -106,7 +112,8 @@ python3 tools/build_release.py \
   --key /path/to/private_ed25519.pem \
   --out dist \
   --changelog "本次更新内容" \
-  --installer /path/to/istoreos-install-all.run \
+  --installer /path/to/小布IPTV-NET完整安装包-X86.run \
+  --installer /path/to/小布IPTV-NET完整安装包-ARM.run \
   --publish
 ```
 

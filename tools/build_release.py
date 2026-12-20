@@ -32,6 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_SLUG_DEFAULT = "bxwjn521/xiaobuIPTV-NET"
+ARCH_LABEL = {"aarch64": "ARM64", "x86_64": "X86_64"}
 
 PROJECTS = {
     "iptv": {
@@ -310,7 +311,7 @@ def main():
     ap.add_argument("--changelog", default="")
     ap.add_argument("--changelog-file", default="")
     ap.add_argument("--min-version", default="")
-    ap.add_argument("--installer", default="", help="单文件安装包路径(作为 Release 资源上传)")
+    ap.add_argument("--installer", action="append", default=[], help="单文件安装包路径(可多次指定，按原文件名上传)")
     ap.add_argument("--extra-file", action="append", default=[], help="额外上传文件，可多次指定")
     ap.add_argument("--reuse-manifest", default="", help="复用旧 manifest 中的 assets 信息(配合 --skip-assets)")
     ap.add_argument("--skip-assets", action="store_true", help="不重新构建 assets 大文件包")
@@ -365,7 +366,7 @@ def main():
             "core": {},
         }
         for arch in ("aarch64", "x86_64"):
-            name = f"{pid}-core-{args.version}-{arch}.tar.gz"
+            name = f"{pid}-core-{args.version}-{ARCH_LABEL.get(arch, arch)}.tar.gz"
             fp = out / name
             print(f"构建 {name} ...")
             build_core_tar(src, cfg, args.version, fp)
@@ -405,11 +406,11 @@ def main():
     sign_manifest(manifest_path, sig_path, args.key)
     files.extend([manifest_path, sig_path])
 
-    if args.installer:
-        inst = Path(args.installer)
+    for inst_arg in (args.installer or []):
+        inst = Path(inst_arg)
         if not inst.exists():
             raise RuntimeError(f"单文件安装包不存在: {inst}")
-        dst = out / "istoreos-install-all.run"
+        dst = out / inst.name
         if inst.resolve() != dst.resolve():
             import shutil
             shutil.copy2(inst, dst)
