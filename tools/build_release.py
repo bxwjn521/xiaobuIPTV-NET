@@ -429,7 +429,7 @@ def main():
         print(f"  {f.name}  {f.stat().st_size} bytes  sha256={sha256_file(f)[:16]}...")
     if args.publish and not args.dry_run:
         token = read_token()
-        body = changelog or f"版本 {args.version}"
+        body = changelog
         publish_release(args.repo, token, tag, f"小布 IPTV + NET {args.version}", body, files)
         print("Release 发布完成")
     else:
