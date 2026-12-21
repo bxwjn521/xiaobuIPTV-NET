@@ -100,13 +100,13 @@ sh 1-xiaobu-IPTV-NET-X86_64-full-installer.run 3   # 只安装 NET
 ## 四、发布新版本（维护说明）
 
 1. 修改 `iptv/` 或 `net/` 源码
-2. 同步更新两个项目中的 `VERSION`（日期格式，如 `2026.12.20`）
+2. 同步更新两个项目中的 `VERSION`：当天首次发版使用 `YYYY.MM.DD`（如 `2026.12.21`），同一天再次发版在日期后依次追加 `.1`、`.2`……（如 `2026.12.21.1`、`2026.12.21.2`）；跨日必须使用当天日期，不沿用前一天日期
 3. 推送源码到 GitHub
 4. 在本地构建并发布 Release：
 
 ```bash
 python3 tools/build_release.py \
-  --version 2026.12.20 \
+  --version 2026.12.21 \
   --iptv-src /path/to/项目1/代码快照 \
   --net-src /path/to/项目2/代码快照 \
   --key /path/to/private_ed25519.pem \
