@@ -99,6 +99,10 @@ _https_lock = threading.Lock()
 _cert_ensure_lock = threading.Lock()
 # 打孔超时兜底: natmap 进程存活但超过该时间仍没有公网映射时自动重启
 STUN_PUNCH_TIMEOUT = 90
+# 健康检查自愈: natmap 进程存活但保活失败(绑定端口未监听)时, 连续多次失败后自动换端口重启
+STUN_HEALTH_FAIL_THRESHOLD = 2
+STUN_HEALTH_RESTART_COOLDOWN = 60
+STUN_HEALTH_RESTART_BACKOFF_MAX = 300
 # 启动时序协调: 同一时间只让一条规则处于初始打洞阶段, 且打洞期间不执行 firewall reload
 _fw_reload_lock = threading.Lock()
 _fw_reload_pending = False
@@ -365,24 +369,29 @@ def _tcp_probe(host, port, timeout=0.6):
 
 
 def _health_check_tunnel(tunnel, rt):
-    """规则可用性检查(内网目标/本地监听/代理监听/Cloudflare同步), 结果写入运行态"""
+    """规则可用性检查(内网目标/本地监听/代理监听/Cloudflare同步), 结果写入运行态。
+    返回 True 表示 natmap 进程或本地绑定端口异常(需要自动重启自愈)。"""
     tid = tunnel.get("id")
     if not tid:
-        return
+        return False
     now = int(time.time())
     if not tunnel.get("enabled") or rt.get("status") != "运行中":
         if rt.get("health_ok") is not None or rt.get("health_error"):
             _rt_update(tid, health_ok=None, health_error="", health_checked=now)
-        return
+        return False
     errs = []
+    natmap_bad = False
     pid = rt.get("pid")
     if not (pid and _pid_alive(pid)):
         errs.append("natmap 进程未运行")
+        natmap_bad = True
     bind_port = int(rt.get("bind_port") or tunnel.get("bind_port") or 0)
     if not bind_port:
         errs.append("未分配本地绑定端口")
+        natmap_bad = True
     elif not _is_local_listen(bind_port, ipv6=False):
         errs.append(f"本地绑定端口 {bind_port} 未监听")
+        natmap_bad = True
     target_host = str(tunnel.get("target_host") or "").strip().strip("[]")
     target_port = int(tunnel.get("target_port") or 0)
     ok_t, err_t = _tcp_probe(target_host, target_port, timeout=0.6)
@@ -402,6 +411,64 @@ def _health_check_tunnel(tunnel, rt):
     if sync_error:
         errs.append(f"Cloudflare 同步失败: {sync_error}")
     _rt_update(tid, health_ok=(len(errs) == 0), health_error="；".join(errs), health_checked=now)
+    return natmap_bad
+
+
+def _restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now=None):
+    """natmap 假死自愈: 进程存活但本地绑定端口未监听(保活/转发失败)连续达阈值时,
+    只重启该规则并让下次 _start_tunnel 自动换新绑定端口; 不影响其它规则。"""
+    if not tunnel or not isinstance(rt, dict):
+        return False
+    tid = tunnel.get("id")
+    if not tid or not tunnel.get("enabled") or rt.get("status") != "运行中":
+        return False
+    now = time.time() if now is None else now
+    # 健康恢复/非 natmap 故障(如内网目标不可达)不累计自愈重启次数
+    if rt.get("health_ok") is True:
+        if rt.get("health_fail_count") or rt.get("health_restart_count"):
+            _rt_update(tid, health_fail_count=0, health_restart_count=0)
+        return False
+    if not natmap_bad:
+        if rt.get("health_fail_count"):
+            _rt_update(tid, health_fail_count=0)
+        return False
+    fail_count = int(rt.get("health_fail_count") or 0) + 1
+    _rt_update(tid, health_fail_count=fail_count)
+    if fail_count < STUN_HEALTH_FAIL_THRESHOLD:
+        return False
+    last_restart = float(rt.get("health_restart_at") or 0)
+    restart_count = int(rt.get("health_restart_count") or 0)
+    cooldown = min(STUN_HEALTH_RESTART_BACKOFF_MAX,
+                   STUN_HEALTH_RESTART_COOLDOWN * (2 ** max(0, restart_count - 1)))
+    if last_restart and (now - last_restart) < cooldown:
+        return False
+    pid = rt.get("pid")
+    name = tunnel.get("remark") or tunnel.get("domain") or tid
+    err = rt.get("health_error") or "natmap 保活异常"
+    try:
+        if pid:
+            _kill_pid(pid)
+    except Exception:
+        pass
+    _rt_update(
+        tid,
+        pid=0,
+        status="重连中",
+        public_ip="",
+        public_port=0,
+        started_at=0,
+        next_start_at=int(now) + 3,
+        health_ok=None,
+        health_error="",
+        health_checked=int(now),
+        health_fail_count=0,
+        health_restart_at=int(now),
+        health_restart_count=restart_count + 1,
+        last_error="健康检查异常，自动重启 natmap",
+    )
+    _save_state()
+    _log(f"[{name}] 连续 {fail_count} 次健康检查失败（{err}），自动重启 natmap 并更换绑定端口")
+    return True
 
 
 def _allocate_bind_port(cfg, exclude_id=None, avoid_ports=None):
@@ -2090,7 +2157,8 @@ def _monitor_tick():
                 if tid in _provisioning_ids:
                     continue
             try:
-                _health_check_tunnel(t, _rt_get(tid))
+                natmap_bad = _health_check_tunnel(t, _rt_get(tid))
+                _restart_unhealthy_tunnel_if_needed(t, _rt_get(tid), natmap_bad, now)
             except Exception as e:
                 log.warning(f"规则健康检查异常 {tid}: {e}")
         _save_state()
