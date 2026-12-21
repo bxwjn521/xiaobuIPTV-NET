@@ -272,6 +272,56 @@ def _overview_update(**kw):
         _overview.update(kw)
 
 
+def _clear_public_mapping(tid, **extra):
+    """清空隧道公网映射相关运行态。
+
+    WAN 重拨/规则重启/停止后旧映射已失效，必须同步清掉 public_ip/public_port，
+    否则排队打洞判断、90 秒打孔超时兜底会把旧映射当成当前可用。
+    """
+    kw = {
+        "public_ip": "",
+        "public_port": 0,
+        "ip4p": "",
+        "kv_port": 0,
+        "started_at": 0,
+        "health_ok": None,
+        "health_error": "",
+        "health_fail_count": 0,
+    }
+    kw.update(extra)
+    _rt_update(tid, **kw)
+
+
+def _reset_tunnels_for_wan_change(cfg, now=None):
+    """WAN IPv4 变化: 杀掉旧 natmap 并清空旧公网映射，让所有启用规则重新串行打洞。"""
+    now = int(time.time() if now is None else now)
+    count = 0
+    for t in cfg.get("tunnels") or []:
+        tid = t.get("id")
+        if not (t.get("enabled") and tid):
+            continue
+        rt = _rt_get(tid)
+        pid = rt.get("pid")
+        if pid:
+            try:
+                _kill_pid(pid)
+            except Exception:
+                pass
+        _rt_update(
+            tid,
+            pid=0,
+            status="重连中",
+            next_start_at=0,
+            next_retry_at=0,
+            sync_error="",
+            last_error="",
+            health_checked=now,
+        )
+        _clear_public_mapping(tid)
+        count += 1
+    return count
+
+
 # ==================================================================
 # 基础工具: 网络/接口/端口
 # ==================================================================
@@ -1417,7 +1467,7 @@ def _start_tunnel_unlocked(cfg, tunnel):
             _save_state()
             _log(f"[{tunnel.get('remark') or tunnel.get('domain')}] 启动 natmap 失败: {e}")
             return False
-        _rt_update(
+        _clear_public_mapping(
             tid,
             pid=proc.pid,
             status="打孔中",
@@ -1457,7 +1507,8 @@ def _stop_tunnel_unlocked(tunnel, close_fw=False, delete_kv=False):
             (EVENTS_DIR / f"{port}.event").unlink()
         except Exception:
             pass
-    _rt_update(tid, pid=0, status="已停止", health_ok=None, health_error="")
+    _rt_update(tid, pid=0, status="已停止")
+    _clear_public_mapping(tid)
     if close_fw and port:
         _firewall_close(port)
     if delete_kv:
@@ -2087,15 +2138,9 @@ def _monitor_tick():
         if wan_ip != old_wan or iface != old_iface:
             _overview_update(wan_iface=iface, wan_ipv4=wan_ip)
             if old_wan and wan_ip != old_wan:
-                _log(f"检测到 WAN IPv4 变化: {old_wan} -> {wan_ip}，重启所有打洞规则")
+                count = _reset_tunnels_for_wan_change(cfg, now)
+                _log(f"检测到 WAN IPv4 变化: {old_wan} -> {wan_ip}，重启所有打洞规则({count} 条)")
                 _overview_update(last_wan_change=int(now))
-                for t in cfg.get("tunnels") or []:
-                    if t.get("enabled") and t.get("id"):
-                        rt = _rt_get(t["id"])
-                        if rt.get("pid"):
-                            _kill_pid(rt.get("pid"))
-                            _rt_update(t["id"], pid=0, status="重连中")
-                        _rt_update(t["id"], next_start_at=0)
                 _save_state()
             else:
                 _save_state()

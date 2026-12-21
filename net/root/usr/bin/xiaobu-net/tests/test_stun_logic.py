@@ -345,6 +345,125 @@ class TestHealthAutoRestart(unittest.TestCase):
         self.assertEqual(rt.get("health_restart_count"), 0)
 
 
+class TestWanChangeRestart(unittest.TestCase):
+    def _reset(self):
+        cfg = {
+            "tunnels": [
+                {"id": "t1", "enabled": True},
+                {"id": "t2", "enabled": False},
+                {"id": "t3", "enabled": True},
+            ],
+        }
+        rts = {
+            "t1": {
+                "pid": 123,
+                "status": "运行中",
+                "public_ip": "1.2.3.4",
+                "public_port": 25455,
+                "ip4p": "2001::1",
+                "kv_port": 25455,
+                "started_at": 100,
+                "next_start_at": 200,
+                "next_retry_at": 300,
+                "sync_error": "旧错误",
+                "last_error": "旧错误",
+                "health_ok": True,
+                "health_error": "",
+                "health_fail_count": 2,
+                "health_checked": 100,
+            },
+            "t2": {
+                "pid": 0,
+                "status": "已停止",
+                "public_ip": "5.6.7.8",
+                "public_port": 12345,
+            },
+            "t3": {
+                "pid": 0,
+                "status": "打孔中",
+                "public_ip": "9.9.9.9",
+                "public_port": 23456,
+                "started_at": 400,
+            },
+        }
+        killed = []
+
+        def fake_get(tid):
+            return rts.setdefault(tid, {})
+
+        def fake_update(tid, **kw):
+            rts.setdefault(tid, {}).update(kw)
+
+        with mock.patch.object(stun, "_rt_get", side_effect=fake_get), \
+             mock.patch.object(stun, "_rt_update", side_effect=fake_update), \
+             mock.patch.object(stun, "_kill_pid", side_effect=lambda p: killed.append(p)):
+            count = stun._reset_tunnels_for_wan_change(cfg, now=1000)
+        return count, rts, killed
+
+    def test_resets_enabled_tunnels_and_clears_stale_public_mapping(self):
+        count, rts, killed = self._reset()
+        self.assertEqual(count, 2)
+        self.assertEqual(killed, [123])
+        for tid in ("t1", "t3"):
+            rt = rts[tid]
+            self.assertEqual(rt["pid"], 0)
+            self.assertEqual(rt["status"], "重连中")
+            self.assertEqual(rt["public_ip"], "")
+            self.assertEqual(rt["public_port"], 0)
+            self.assertEqual(rt["ip4p"], "")
+            self.assertEqual(rt["kv_port"], 0)
+            self.assertEqual(rt["started_at"], 0)
+            self.assertEqual(rt["next_start_at"], 0)
+            self.assertEqual(rt["next_retry_at"], 0)
+            self.assertEqual(rt["sync_error"], "")
+            self.assertEqual(rt["last_error"], "")
+            self.assertIsNone(rt["health_ok"])
+            self.assertEqual(rt["health_fail_count"], 0)
+            self.assertEqual(rt["health_checked"], 1000)
+        # 停用规则不动
+        self.assertEqual(rts["t2"]["public_ip"], "5.6.7.8")
+        self.assertEqual(rts["t2"]["pid"], 0)
+
+    def test_reset_then_other_tunnel_is_considered_punching(self):
+        _count, rts, _killed = self._reset()
+        rts["t1"].update(pid=555, status="打孔中")
+        with mock.patch.object(stun, "_rt", rts):
+            self.assertTrue(stun._other_tunnel_punching("t3"))
+
+
+class TestStopClearsPublicMapping(unittest.TestCase):
+    def test_stop_clears_stale_public_mapping(self):
+        rt = {
+            "pid": 0,
+            "status": "运行中",
+            "bind_port": 0,
+            "public_ip": "1.2.3.4",
+            "public_port": 25455,
+            "ip4p": "2001::1",
+            "kv_port": 25455,
+            "started_at": 123,
+            "health_ok": True,
+            "health_fail_count": 2,
+        }
+        tunnel = {"id": "t1", "enabled": True, "bind_port": 0}
+
+        def fake_update(tid, **kw):
+            rt.update(kw)
+
+        with mock.patch.object(stun, "_rt_get", return_value=rt), \
+             mock.patch.object(stun, "_rt_update", side_effect=fake_update), \
+             mock.patch.object(stun, "_save_state"):
+            stun._stop_tunnel(tunnel)
+        self.assertEqual(rt["status"], "已停止")
+        self.assertEqual(rt["public_ip"], "")
+        self.assertEqual(rt["public_port"], 0)
+        self.assertEqual(rt["ip4p"], "")
+        self.assertEqual(rt["kv_port"], 0)
+        self.assertEqual(rt["started_at"], 0)
+        self.assertIsNone(rt["health_ok"])
+        self.assertEqual(rt["health_fail_count"], 0)
+
+
 class TestForceOverwriteDns(unittest.TestCase):
     def _fake_req(self, calls):
         def _req(token, method, path, body=None):
