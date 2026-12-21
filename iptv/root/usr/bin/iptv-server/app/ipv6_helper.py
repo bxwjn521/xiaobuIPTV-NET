@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 # 项目2 的多IPv6数据（可选：不存在则 item 模式为空，不影响 wan/all/none）
@@ -24,6 +25,9 @@ XB_CONFIG_FILE = XB_MULTIIPV6_DIR / "config.json"
 LAN_FALLBACK = "eth3"
 
 _PD_CACHE = {}
+# PD 前缀缓存有效期: 仅用于同一次请求内多次构造条目地址; 不能永久缓存,
+# 否则 PPPoE 重拨/前缀变化后 watchdog 仍按旧前缀算地址, 会无限刷新 nginx + fw4 reload。
+_PD_CACHE_TTL = 3.0
 _XB_CONFIG_CACHE = None
 
 
@@ -174,8 +178,9 @@ def _prefix_of(ipv6):
 def _get_pd_prefix(iface=None):
     """读取 LAN 当前 PD 前缀，返回 {iface, full, prefix} 或 None。"""
     iface = _safe_iface(iface or "") or _lan_device()
-    if iface in _PD_CACHE:
-        return _PD_CACHE[iface]
+    cached = _PD_CACHE.get(iface)
+    if cached and (time.time() - cached[0]) < _PD_CACHE_TTL:
+        return cached[1]
     ok, out = _run(["ip", "-6", "addr", "show", "dev", iface])
     if not ok:
         return None
@@ -192,7 +197,7 @@ def _get_pd_prefix(iface=None):
         base = _prefix_of(ip)
         if base:
             res = {"iface": iface, "full": ip, "prefix": base}
-            _PD_CACHE[iface] = res
+            _PD_CACHE[iface] = (time.time(), res)
             return res
     return None
 
