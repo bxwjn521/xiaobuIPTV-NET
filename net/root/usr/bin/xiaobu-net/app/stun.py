@@ -1787,19 +1787,25 @@ def _resolve_a_dns(host, servers=("223.6.6.6", "223.5.5.5")):
         return []
 
 
-def _tcp_stun_probe(ip, port, timeout=3.5):
+def _tcp_stun_probe(ip, port, timeout=1.5):
+    """实际发送 TCP STUN Binding 请求, 收到成功响应返回耗时(ms), 否则 None。
+    natmap 在 TCP 转发模式(-h 保活)下 STUN 走 TCP, UDP-only 的 STUN 服务器会导致打洞失败。"""
+    tid = os.urandom(12)
+    pkt = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tid
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    t0 = time.time()
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        try:
-            s.connect((ip, int(port)))
-            s.sendall(struct.pack("!HHI", 0x0001, 0, 0x2112A442) + os.urandom(12))
-            data = s.recv(128)
-            return len(data) >= 20 and data[:2] == b"\x01\x01"
-        finally:
-            s.close()
+        s.connect((str(ip), int(port)))
+        s.sendall(pkt)
+        data = s.recv(256)
+        if len(data) >= 20 and data[:2] == b"\x01\x01":
+            return (time.time() - t0) * 1000.0
+        return None
     except Exception:
-        return False
+        return None
+    finally:
+        s.close()
 
 
 def _udp_stun_probe(ip, port, timeout=1.0):
@@ -1813,27 +1819,6 @@ def _udp_stun_probe(ip, port, timeout=1.0):
     try:
         s.sendto(pkt, (str(ip), int(port)))
         data, _ = s.recvfrom(1024)
-        if len(data) >= 20 and data[:2] == b"\x01\x01":
-            return (time.time() - t0) * 1000.0
-        return None
-    except Exception:
-        return None
-    finally:
-        s.close()
-
-
-def _tcp_stun_probe(ip, port, timeout=1.5):
-    """实际发送 TCP STUN Binding 请求, 收到成功响应返回耗时(ms), 否则 None。
-    natmap 在 TCP 转发模式(-h 保活)下 STUN 走 TCP, UDP-only 的 STUN 服务器会导致打洞失败。"""
-    tid = os.urandom(12)
-    pkt = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tid
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    t0 = time.time()
-    try:
-        s.connect((str(ip), int(port)))
-        s.sendall(pkt)
-        data = s.recv(256)
         if len(data) >= 20 and data[:2] == b"\x01\x01":
             return (time.time() - t0) * 1000.0
         return None
