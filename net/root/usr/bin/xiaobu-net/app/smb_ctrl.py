@@ -97,34 +97,38 @@ def _run_init(step):
     return ok
 
 
-@router.post("/toggle")
-async def toggle(req: ToggleReq):
-    action = (req.action or "").strip().lower()
-    if action not in ("disable", "enable"):
-        raise HTTPException(400, "action 必须为 disable 或 enable")
-
-    if action == "disable":
-        # 1) 停止服务
-        _run_init("stop")
-        # 2) 禁用开机自启(移除 rc.d 软链)
-        _run_init("disable")
-        log.info("已彻底禁用系统 samba4")
-    else:
+def apply_enabled(enabled):
+    """直接切换系统 SMB 服务状态(供备份恢复调用), 返回最新状态."""
+    if enabled:
         # 1) 恢复开机自启
         _run_init("enable")
         # 2) 启动服务
         _run_init("start")
         log.info("已启用系统 samba4")
-
-    # 返回最新状态
+    else:
+        # 1) 停止服务
+        _run_init("stop")
+        # 2) 禁用开机自启(移除 rc.d 软链)
+        _run_init("disable")
+        log.info("已彻底禁用系统 samba4")
     occupied = _occupied()
     auto_start = _auto_start()
-    enabled = occupied or auto_start
+    return {
+        "occupied": occupied,
+        "auto_start": auto_start,
+        "enabled": occupied or auto_start,
+        "detail": _detail(occupied, auto_start),
+    }
+
+
+@router.post("/toggle")
+async def toggle(req: ToggleReq):
+    action = (req.action or "").strip().lower()
+    if action not in ("disable", "enable"):
+        raise HTTPException(400, "action 必须为 disable 或 enable")
+    res = apply_enabled(action == "enable")
     return {
         "success": True,
         "message": "已禁用系统 SMB 服务" if action == "disable" else "已启用系统 SMB 服务",
-        "occupied": occupied,
-        "auto_start": auto_start,
-        "enabled": enabled,
-        "detail": _detail(occupied, auto_start),
+        **res,
     }

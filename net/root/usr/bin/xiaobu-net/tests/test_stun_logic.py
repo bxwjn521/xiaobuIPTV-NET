@@ -464,6 +464,233 @@ class TestStopClearsPublicMapping(unittest.TestCase):
         self.assertEqual(rt["health_fail_count"], 0)
 
 
+class TestIpv6ExtPortSameAsTarget(unittest.TestCase):
+    def _cfg(self):
+        return {
+            "cloudflare": {"zone_name": "bxwjn.cn"},
+            "tunnels": [
+                {
+                    "id": "t1", "remark": "NAS", "domain": "nas.bxwjn.cn",
+                    "target_host": "192.168.1.2", "target_port": 5666,
+                    "https": True, "enabled": True, "ipv6_source": "item",
+                    "ipv6_item_id": "04ea3690", "ipv6_ext_port": 60326,
+                },
+            ],
+            "ipv6_forwards": [],
+        }
+
+    def test_ensure_prefers_target_port_when_missing(self):
+        cfg = self._cfg()
+        t = {"id": "t2", "target_port": 4567, "ipv6_source": "item", "ipv6_item_id": "x"}
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", return_value="240e:318::2"), \
+             mock.patch.object(stun, "_ipv6_target_port_available", return_value=(True, "")):
+            p = stun._ensure_tunnel_ipv6_port(t, cfg, "240e:318::2", strict_target=True)
+        self.assertEqual(p, 4567)
+        self.assertEqual(t["ipv6_ext_port"], 4567)
+
+    def test_ensure_strict_target_rejects_busy_port(self):
+        cfg = self._cfg()
+        t = {"id": "t2", "target_port": 1232, "ipv6_source": "item", "ipv6_item_id": "x"}
+        with mock.patch.object(stun, "_ipv6_target_port_available", return_value=(False, "端口被占用")):
+            with self.assertRaises(RuntimeError):
+                stun._ensure_tunnel_ipv6_port(t, cfg, "240e:318::2", strict_target=True)
+        self.assertNotIn("ipv6_ext_port", t)
+
+    def test_existing_valid_port_is_preserved(self):
+        cfg = self._cfg()
+        t = {"id": "t2", "target_port": 4567, "ipv6_source": "item", "ipv6_ext_port": 60123}
+        p = stun._ensure_tunnel_ipv6_port(t, cfg, "240e:318::2", strict_target=True)
+        self.assertEqual(p, 60123)
+
+    def test_target_port_conflict_checks(self):
+        cfg = self._cfg()
+        cfg["tunnels"][0]["ipv6_ext_port"] = 5666
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", return_value="240e:318::1"), \
+             mock.patch.object(stun, "_port_free_on_ipv6", return_value=True):
+            ok, msg = stun._ipv6_target_port_available(cfg, "240e:318::1", 5666)
+            self.assertFalse(ok)
+            self.assertIn("已被公网穿透规则", msg)
+            ok2, _ = stun._ipv6_target_port_available(cfg, "240e:318::1", 4567)
+            self.assertTrue(ok2)
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", return_value="240e:318::9"), \
+             mock.patch.object(stun, "_port_free_on_ipv6", return_value=False):
+            ok3, msg3 = stun._ipv6_target_port_available(cfg, "240e:318::9", 4567)
+            self.assertFalse(ok3)
+            self.assertIn("已被本机其它服务占用", msg3)
+
+
+class TestMigrateExistingIpv6Ports(unittest.TestCase):
+    def test_conflict_plus_one_and_skip_used(self):
+        cfg = {
+            "settings": {},
+            "ipv6_forwards": [],
+            "tunnels": [
+                {"id": "a", "remark": "IPTV-1", "domain": "iptv.bxwjn.cn", "target_port": 1232,
+                 "ipv6_source": "item", "ipv6_item_id": "A", "ipv6_ext_port": 55759, "enabled": True},
+                {"id": "b", "remark": "IPTV-2", "domain": "iptv.bxwjn.cn", "target_port": 1234,
+                 "ipv6_source": "item", "ipv6_item_id": "A", "ipv6_ext_port": 56794, "enabled": True},
+                {"id": "c", "remark": "IPTV-3", "domain": "iptv.bxwjn.cn", "target_port": 1233,
+                 "ipv6_source": "item", "ipv6_item_id": "A", "ipv6_ext_port": 55654, "enabled": True},
+                {"id": "d", "remark": "NET", "domain": "net.bxwjn.cn", "target_port": 1235,
+                 "ipv6_source": "item", "ipv6_item_id": "C", "ipv6_ext_port": 64762, "enabled": True},
+            ],
+        }
+        blocked = {("240e::A", 1232), ("240e::A", 1234), ("240e::C", 1235)}
+
+        def fake_resolve(t):
+            return "240e::A" if t.get("ipv6_item_id") == "A" else "240e::C"
+
+        def fake_free(ip6, port):
+            return (ip6, port) not in blocked
+
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", side_effect=fake_resolve), \
+             mock.patch.object(stun, "_local_nginx_ipv6_reserved_hit", return_value=False), \
+             mock.patch.object(stun, "_port_free_on_ipv6", side_effect=fake_free):
+            changes = stun._migrate_existing_ipv6_ports(cfg)
+        ports = {t["id"]: t["ipv6_ext_port"] for t in cfg["tunnels"]}
+        self.assertEqual(ports["c"], 1233)   # 无冲突直接用内网端口
+        self.assertEqual(ports["a"], 1235)   # 1232 冲突，1233 被占，1234 仍冲突，顺延到 1235
+        self.assertEqual(ports["b"], 1236)   # 1234 冲突，顺延到 1236
+        self.assertEqual(ports["d"], 1236)   # 1235 冲突 +1，不同 IPv6 地址可与其它规则同端口
+        self.assertEqual(len(changes), 4)
+
+    def test_existing_fixed_port_kept_and_own_old_port_ignored(self):
+        cfg = {
+            "settings": {},
+            "ipv6_forwards": [],
+            "tunnels": [
+                {"id": "e", "remark": "clash", "domain": "clash.bxwjn.cn", "target_port": 9090,
+                 "ipv6_source": "item", "ipv6_item_id": "E", "ipv6_ext_port": 9091, "enabled": True},
+            ],
+        }
+        # 9090 被占用；9091 正在被本规则原有 nginx 监听，也应视为可用
+        def fake_free(ip6, port):
+            return port not in (9090, 9091)
+
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", return_value="240e::E"), \
+             mock.patch.object(stun, "_local_nginx_ipv6_reserved_hit", return_value=False), \
+             mock.patch.object(stun, "_port_free_on_ipv6", side_effect=fake_free):
+            changes = stun._migrate_existing_ipv6_ports(cfg)
+        self.assertEqual(cfg["tunnels"][0]["ipv6_ext_port"], 9091)
+        self.assertEqual(changes, [])
+
+
+class TestIpv6FixedForward(unittest.TestCase):
+    def _cfg(self, forwards=None):
+        return {
+            "cloudflare": {"zone_name": "bxwjn.cn"},
+            "tunnels": [
+                {
+                    "id": "t1",
+                    "remark": "NAS",
+                    "domain": "nas.bxwjn.cn",
+                    "target_host": "192.168.1.2",
+                    "target_port": 5666,
+                    "https": True,
+                    "enabled": True,
+                    "ipv6_source": "item",
+                    "ipv6_item_id": "04ea3690",
+                    "ipv6_ext_port": 60326,
+                },
+            ],
+            "ipv6_forwards": forwards or [],
+        }
+
+    def test_entry_domain_maps_to_ipv6_relay(self):
+        cfg = self._cfg()
+        t, host, err = stun._find_ipv6_forward_rule(cfg, "nas.bxwjn.cn")
+        self.assertEqual(err, "")
+        self.assertEqual(t["id"], "t1")
+        self.assertEqual(host, "nasipv6.bxwjn.cn")
+        t2, host2, err2 = stun._find_ipv6_forward_rule(cfg, "nasipv6.bxwjn.cn")
+        self.assertEqual(err2, "")
+        self.assertEqual(t2["id"], "t1")
+        self.assertEqual(host2, "nasipv6.bxwjn.cn")
+        _, _, err3 = stun._find_ipv6_forward_rule(cfg, "unknown.bxwjn.cn")
+        self.assertIn("没有对应", err3)
+
+    def test_validate_fixed_port_and_conflicts(self):
+        cfg = self._cfg()
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", return_value="240e:318:5f8e:3100:7f31:207d:5244:4274"), \
+             mock.patch.object(stun, "_port_free_on_ipv6", return_value=True) as free:
+            ok, msg, fields = stun._validate_ipv6_forward(
+                cfg, "nas.bxwjn.cn", 4567, "192.168.1.2", 4567, None
+            )
+            self.assertTrue(ok, msg)
+            self.assertEqual(fields["entry_port"], 4567)
+            self.assertEqual(fields["_entry_host"], "nasipv6.bxwjn.cn")
+            self.assertEqual(fields["_ipv6"], "240e:318:5f8e:3100:7f31:207d:5244:4274")
+            free.assert_called_with("240e:318:5f8e:3100:7f31:207d:5244:4274", 4567)
+
+            ok2, msg2, _ = stun._validate_ipv6_forward(
+                cfg, "nas.bxwjn.cn", 0, "192.168.1.2", 4567, None
+            )
+            self.assertFalse(ok2)
+            self.assertIn("1-65535", msg2)
+
+            ok3, msg3, _ = stun._validate_ipv6_forward(
+                cfg, "nas.bxwjn.cn", 4567, "192.168.1.2", 4567, None
+            )
+            self.assertTrue(ok3, msg3)
+
+        # 端口被本机其它服务占用
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", return_value="240e:318:5f8e:3100:7f31:207d:5244:4274"), \
+             mock.patch.object(stun, "_port_free_on_ipv6", return_value=False):
+            ok4, msg4, _ = stun._validate_ipv6_forward(
+                cfg, "nas.bxwjn.cn", 4567, "192.168.1.2", 4567, None
+            )
+            self.assertFalse(ok4)
+            self.assertIn("已被本机其它服务占用", msg4)
+
+    def test_conflict_with_existing_forward_and_tunnel(self):
+        cfg = self._cfg(forwards=[{
+            "id": "f1", "entry_domain": "nas.bxwjn.cn", "entry_port": 4567,
+            "target_host": "192.168.1.2", "target_port": 4567, "enabled": True,
+        }])
+        with mock.patch.object(stun, "_resolve_tunnel_ipv6", return_value="240e:318:5f8e:3100:7f31:207d:5244:4274"), \
+             mock.patch.object(stun, "_port_free_on_ipv6", return_value=True):
+            ok, msg, _ = stun._validate_ipv6_forward(
+                cfg, "nas.bxwjn.cn", 4567, "192.168.1.2", 4567, None
+            )
+            self.assertFalse(ok)
+            self.assertIn("占用", msg)
+            # 编辑自身同端口允许
+            ok2, msg2, _ = stun._validate_ipv6_forward(
+                cfg, "nas.bxwjn.cn", 4567, "192.168.1.2", 4567, "f1"
+            )
+            self.assertTrue(ok2, msg2)
+            # 与打洞规则 IPv6 外网端口冲突
+            ok3, msg3, _ = stun._validate_ipv6_forward(
+                cfg, "nas.bxwjn.cn", 60326, "192.168.1.2", 4567, "f1"
+            )
+            self.assertFalse(ok3)
+            self.assertIn("公网穿透规则", msg3)
+
+    def test_nginx_config_https_and_http_redirect(self):
+        cfg = self._cfg()
+        f = {
+            "id": "f1", "remark": "网盘", "entry_domain": "nas.bxwjn.cn",
+            "entry_port": 4567, "target_host": "192.168.1.2", "target_port": 4567,
+            "enabled": True,
+        }
+        content = stun._nginx_https_config(
+            cfg, [], [],
+            [(f, "240e:318:5f8e:3100:7f31:207d:5244:4274", "nasipv6.bxwjn.cn")],
+        )
+        self.assertIn("listen [240e:318:5f8e:3100:7f31:207d:5244:4274]:4567 ssl;", content)
+        self.assertIn("server_name nasipv6.bxwjn.cn;", content)
+        self.assertIn("error_page 497 =301 https://$host:$server_port$request_uri;", content)
+        self.assertIn("proxy_pass http://192.168.1.2:4567;", content)
+
+    def test_required_cert_domains_include_forward_entry_host(self):
+        cfg = self._cfg(forwards=[{
+            "id": "f1", "entry_domain": "nas.bxwjn.cn", "entry_port": 4567,
+            "target_host": "192.168.1.2", "target_port": 4567, "enabled": True,
+        }])
+        domains = stun._required_cert_domains(cfg)
+        self.assertIn("nasipv6.bxwjn.cn", domains)
+
+
 class TestForceOverwriteDns(unittest.TestCase):
     def _fake_req(self, calls):
         def _req(token, method, path, body=None):
@@ -677,6 +904,61 @@ class TestCertCleanupInUse(unittest.TestCase):
                             "https": True, "ipv6_source": "wan"}],
         )
         self.assertEqual(calls, [])
+
+
+class TestChooseStun(unittest.TestCase):
+    def setUp(self):
+        stun._stun_cache["key"] = ""
+        stun._stun_cache["ts"] = 0
+
+    def test_picks_first_udp_responsive_server(self):
+        cfg = {
+            "settings": {
+                "stun_host": "bad.example.com",
+                "stun_port": 3478,
+                "stun_fallbacks": [
+                    {"host": "good-cn.example.com", "port": 3478},
+                    {"host": "other.example.com", "port": 3478},
+                ],
+            }
+        }
+        dns = {
+            "bad.example.com": ["1.1.1.1"],
+            "good-cn.example.com": ["2.2.2.2"],
+            "other.example.com": ["3.3.3.3"],
+        }
+        probed = []
+
+        def fake_probe(ip, port, timeout=1.0):
+            probed.append(ip)
+            return 25.0 if ip == "2.2.2.2" else None
+
+        with mock.patch.object(stun, "_resolve_a_dns", side_effect=lambda h: dns.get(h, [])), \
+             mock.patch.object(stun, "_udp_stun_probe", side_effect=fake_probe):
+            val = stun._choose_stun(cfg)
+        self.assertEqual(val, ("2.2.2.2", 3478, "good-cn.example.com"))
+        # 坏服务器探测失败后继续找下一个, 找到即停止, 不再探测后面的服务器
+        self.assertEqual(probed, ["1.1.1.1", "2.2.2.2"])
+
+    def test_udp_probe_ignores_tcp_only_server(self):
+        cfg = {"settings": {"stun_host": "tcp-only.example.com", "stun_port": 3478,
+                            "stun_fallbacks": [{"host": "udp-ok.example.com", "port": 3478}]}}
+        dns = {"tcp-only.example.com": ["1.1.1.1"], "udp-ok.example.com": ["2.2.2.2"]}
+
+        def fake_probe(ip, port, timeout=1.0):
+            return 30.0 if ip == "2.2.2.2" else None
+
+        with mock.patch.object(stun, "_resolve_a_dns", side_effect=lambda h: dns.get(h, [])), \
+             mock.patch.object(stun, "_udp_stun_probe", side_effect=fake_probe):
+            val = stun._choose_stun(cfg)
+        self.assertEqual(val, ("2.2.2.2", 3478, "udp-ok.example.com"))
+
+    def test_fallback_to_first_resolved_when_none_responsive(self):
+        cfg = {"settings": {"stun_host": "a.example.com", "stun_port": 3478, "stun_fallbacks": []}}
+        with mock.patch.object(stun, "_resolve_a_dns", return_value=["1.2.3.4"]), \
+             mock.patch.object(stun, "_udp_stun_probe", return_value=None):
+            val = stun._choose_stun(cfg)
+        self.assertEqual(val, ("1.2.3.4", 3478, "a.example.com"))
 
 
 if __name__ == "__main__":

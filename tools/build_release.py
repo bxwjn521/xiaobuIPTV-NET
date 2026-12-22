@@ -81,6 +81,7 @@ PROJECTS = {
             "usr/bin/xiaobu-net/static/file.html",
             "usr/bin/xiaobu-net/static/favicon.svg",
             "usr/bin/xiaobu-net/static/stun-tutorial.html",
+            "usr/bin/xiaobu-net/static/stun-app-guide.html",
             "etc/init.d/xiaobu-net",
             "usr/lib/lua/luci/controller/xiaobunet.lua",
         ],

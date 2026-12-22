@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>应用端口映射与公网穿透说明 · 小布的网络设置</title>
+<meta name="description" content="说明公网穿透（打洞规则）与应用端口映射的分工：为什么 IPv4 不能在飞牛等 NAS 界面直接打开应用，IPv6 下为什么要先添加应用端口映射，以及打洞规则和端口如何设置。">
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#f4f6fb;--card:#ffffff;--ink:#0f172a;--ink-2:#334155;--muted:#64748b;--line:#e6eaf2;
+  --blue:#2563eb;--blue-2:#1d4ed8;--blue-soft:#eff6ff;
+  --green:#15803d;--green-soft:#f0fdf4;--green-line:#bbf7d0;
+  --amber:#b45309;--amber-soft:#fffbeb;--amber-line:#fde68a;
+  --red:#b91c1c;--red-soft:#fef2f2;--red-line:#fecaca;
+  --purple:#6d28d9;--purple-soft:#f5f3ff;
+  --radius:16px;
+  --shadow:0 12px 34px rgba(15,23,42,.07),0 2px 8px rgba(15,23,42,.04);
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+}
+html{scroll-behavior:smooth}
+body{font-family:var(--font);color:var(--ink);background:var(--bg);line-height:1.75;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+img{max-width:100%;display:block}
+button{font-family:inherit}
+body::before{content:"";position:fixed;inset:0;z-index:-2;background:
+  radial-gradient(900px 480px at 8% -5%,rgba(37,99,235,.10),transparent 60%),
+  radial-gradient(900px 520px at 100% 8%,rgba(21,128,61,.09),transparent 60%),
+  linear-gradient(180deg,#f7f9fd 0%,var(--bg) 42%,#f1f4fa 100%)}
+.hero{position:relative;overflow:hidden;color:#fff;background:linear-gradient(135deg,#07162f 0%,#0d254f 46%,#12336e 100%)}
+.hero::before{content:"";position:absolute;inset:0;background:
+  radial-gradient(560px 320px at 12% 8%,rgba(59,130,246,.30),transparent 65%),
+  radial-gradient(620px 420px at 88% 12%,rgba(16,185,129,.20),transparent 65%)}
+.topbar,.hero-inner{position:relative;z-index:1;max-width:1060px;margin:0 auto;padding-left:26px;padding-right:26px}
+.topbar{padding-top:18px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brand{display:flex;align-items:center;gap:9px;color:#fff;font-weight:650;font-size:14px;letter-spacing:.02em}
+.brand:hover{text-decoration:none}
+.brand-mark{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,#3b82f6,#60a5fa);display:inline-flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:14px}
+.top-link{color:rgba(255,255,255,.86);font-size:13px;padding:6px 13px;border-radius:999px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.07);transition:.2s}
+.top-link:hover{color:#fff;background:rgba(255,255,255,.15);text-decoration:none}
+.hero-inner{padding-top:46px;padding-bottom:78px}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;letter-spacing:.08em;color:#bfdbfe;background:rgba(59,130,246,.16);border:1px solid rgba(147,197,253,.32);border-radius:999px;padding:5px 12px}
+.hero h1{margin:16px 0 0;font-size:clamp(27px,4vw,42px);line-height:1.22;font-weight:800;letter-spacing:-.01em}
+.hero .lead{margin-top:16px;max-width:760px;color:rgba(226,238,255,.84);font-size:15px;line-height:1.85}
+.shell{max-width:1060px;margin:0 auto;padding:0 26px 64px}
+.key-card{margin-top:-42px;position:relative;z-index:2;background:#fff;border:1px solid #e6eaf2;border-radius:18px;box-shadow:0 22px 54px rgba(8,23,51,.14);padding:22px 24px}
+.key-card h2{font-size:15px;font-weight:750;color:var(--ink);margin-bottom:14px;display:flex;align-items:center;gap:8px}
+.key-list{display:grid;grid-template-columns:1fr;gap:10px;list-style:none}
+.key-list li{display:flex;gap:11px;align-items:flex-start;padding:11px 13px;border-radius:12px;font-size:14px;line-height:1.75;border:1px solid}
+.key-list li b{font-weight:750}
+.key-list .ok{background:var(--green-soft);border-color:var(--green-line);color:#14532d}
+.key-list .warn{background:var(--amber-soft);border-color:var(--amber-line);color:#78350f}
+.key-list .no{background:var(--red-soft);border-color:var(--red-line);color:#7f1d1d}
+.badge{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;min-width:46px;height:23px;padding:0 7px;border-radius:7px;font-size:11.5px;font-weight:750;letter-spacing:.02em;margin-top:2px}
+.badge.ok{background:#dcfce7;color:#166534}
+.badge.warn{background:#fef3c7;color:#92400e}
+.badge.no{background:#fee2e2;color:#991b1b}
+.toc{margin-top:22px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:12px 14px;display:flex;flex-wrap:wrap;gap:8px;box-shadow:0 6px 20px rgba(15,23,42,.04)}
+.toc a{font-size:12.5px;color:var(--ink-2);padding:5px 11px;border-radius:999px;background:#f4f7fc;border:1px solid transparent;transition:.18s}
+.toc a:hover{background:var(--blue-soft);color:var(--blue-2);border-color:#dbeafe;text-decoration:none}
+section{margin-top:26px;background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:24px 26px;box-shadow:var(--shadow);scroll-margin-top:16px}
+section h2{font-size:19px;font-weight:800;letter-spacing:-.01em;margin-bottom:6px;display:flex;align-items:center;gap:9px}
+section h2 .num{display:inline-flex;width:27px;height:27px;border-radius:9px;align-items:center;justify-content:center;font-size:13px;font-weight:800;color:#fff;background:linear-gradient(135deg,#2563eb,#3b82f6);flex:0 0 auto}
+section h3{font-size:15px;font-weight:750;margin:20px 0 8px;color:var(--ink)}
+section p{font-size:14px;color:var(--ink-2);margin:8px 0}
+section p.sub{font-size:12.5px;color:var(--muted)}
+.hint{font-size:13px;color:#92400e;background:var(--amber-soft);border:1px solid var(--amber-line);border-radius:12px;padding:11px 14px;margin-top:12px;line-height:1.75}
+.hint.green{color:#14532d;background:var(--green-soft);border-color:var(--green-line)}
+.hint.blue{color:#1e3a8a;background:var(--blue-soft);border-color:#dbeafe}
+.hint.red{color:#7f1d1d;background:var(--red-soft);border-color:var(--red-line)}
+.hint b{font-weight:750}
+.table-wrap{overflow-x:auto;margin-top:12px;border:1px solid var(--line);border-radius:12px}
+table{width:100%;border-collapse:collapse;font-size:13.5px;min-width:640px;background:#fff}
+th,td{padding:10px 12px;border-bottom:1px solid #eef1f6;text-align:left;vertical-align:top;line-height:1.65}
+th{background:#f8fafc;font-weight:700;color:var(--ink);font-size:13px;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+td b{color:var(--ink);font-weight:700}
+.tag{display:inline-block;font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.tag.v4{background:#eff6ff;color:#1d4ed8}
+.tag.v6{background:#f0fdf4;color:#15803d}
+.tag.both{background:#f5f3ff;color:#6d28d9}
+.tag.no{background:#fef2f2;color:#b91c1c}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
+.mini{border:1px solid var(--line);border-radius:13px;padding:14px 15px;background:#fcfdff}
+.mini .t{font-size:14px;font-weight:750;margin-bottom:5px;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.mini p{font-size:13px;color:var(--ink-2);margin:4px 0}
+.mini ul{margin:6px 0 0 18px;font-size:13px;color:var(--ink-2);line-height:1.8}
+.mini.green{background:var(--green-soft);border-color:var(--green-line)}
+.mini.amber{background:var(--amber-soft);border-color:var(--amber-line)}
+.mini.red{background:var(--red-soft);border-color:var(--red-line)}
+.mini.blue{background:var(--blue-soft);border-color:#dbeafe}
+.flow-note{margin-top:14px;border:1px dashed #cbd5e1;border-radius:13px;background:#f8fafc;padding:15px 16px;font-size:13.5px;color:var(--ink-2);line-height:1.85}
+.flow-note code{background:#eef2f7;border-radius:6px;padding:1px 6px;font-size:12.5px;color:#0f172a;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.flow-steps{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:8px}
+.flow-steps span{font-size:12.5px;font-weight:650;padding:5px 10px;border-radius:9px;background:#fff;border:1px solid #e2e8f0;color:#334155}
+.flow-steps i{color:#94a3b8;font-style:normal;font-weight:700}
+.steps{counter-reset:step;margin-top:12px;display:grid;gap:10px}
+.step{position:relative;padding:12px 14px 12px 46px;border:1px solid var(--line);border-radius:12px;background:#fcfdff;font-size:13.8px;color:var(--ink-2);line-height:1.75}
+.step::before{counter-increment:step;content:counter(step);position:absolute;left:13px;top:12px;width:23px;height:23px;border-radius:8px;background:linear-gradient(135deg,#2563eb,#3b82f6);color:#fff;font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center}
+.step b{color:var(--ink);font-weight:750}
+.field-list{margin:8px 0 0 18px;font-size:13.5px;color:var(--ink-2);line-height:1.9}
+.field-list li b{color:var(--ink)}
+.field-list code,.inline-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:#eef2f7;color:#0f172a;border-radius:6px;padding:1px 6px}
+figure{margin:14px 0 0;border:1px solid var(--line);border-radius:13px;overflow:hidden;background:#f8fafc}
+figure a{display:block;cursor:zoom-in}
+figure img{width:100%;height:auto;background:#fff}
+figcaption{padding:10px 13px;font-size:12.5px;color:var(--muted);line-height:1.7;border-top:1px solid var(--line);background:#fff}
+figcaption b{color:var(--ink-2);font-weight:700}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:4px}
+.faq{display:grid;gap:10px;margin-top:12px}
+.faq details{border:1px solid var(--line);border-radius:12px;padding:0 14px;background:#fcfdff}
+.faq summary{cursor:pointer;font-size:14px;font-weight:700;padding:12px 0;color:var(--ink)}
+.faq details p{padding:0 0 12px;margin:0;font-size:13.5px}
+footer{max-width:1060px;margin:0 auto;padding:0 26px 46px;color:var(--muted);font-size:12.5px;line-height:1.8;text-align:center}
+@media (max-width:760px){
+  .shell,.topbar,.hero-inner,footer{padding-left:16px;padding-right:16px}
+  section{padding:18px 16px}
+  .key-card{padding:17px 15px}
+  .cards,.grid2{grid-template-columns:1fr}
+  .hero-inner{padding-top:34px;padding-bottom:68px}
+}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="topbar">
+    <a class="brand" href="/static/index.html#stun"><span class="brand-mark">布</span> 小布的网络设置 · 使用说明</a>
+    <a class="top-link" href="/static/index.html#stun">返回公网穿透</a>
+  </div>
+  <div class="hero-inner">
+    <span class="eyebrow">应用端口映射 · 公网穿透</span>
+    <h1>打洞规则与应用端口映射说明</h1>
+    <p class="lead">一句话区分：<b>用浏览器从外网打开应用</b>，只需要「添加公网穿透」（打洞规则）；<b>要在飞牛或其他 NAS 的应用界面里直接打开应用</b>，必须在 IPv6 环境下额外添加「应用端口映射」。</p>
+  </div>
+</header>
+
+<main class="shell">
+  <div class="key-card">
+    <h2>先看结论</h2>
+    <ul class="key-list">
+      <li class="ok"><span class="badge ok">可以</span><div><b>应用单独建打洞规则后，可以用应用自己的域名从 IPv4 / IPv6 浏览器访问。</b>例如 <code class="inline-code">https://nas.example.com</code>，外网打开后 Cloudflare 会自动跳到当前可用的打洞端口，不需要手填动态端口。</div></li>
+      <li class="warn"><span class="badge warn">额外一步</span><div><b>在 IPv6 环境下的飞牛 / 其他 NAS 界面中直接打开应用：只建打洞规则不够，必须先添加「应用端口映射」。</b>应用端口映射会在该应用的 IPv6 中转域名上监听固定端口，NAS 界面才能用固定地址直接打开应用。</div></li>
+      <li class="no"><span class="badge no">不支持</span><div><b>公网 IPv4 环境无法在飞牛 / 其他 NAS 界面中直接打开应用。</b>即使添加了应用端口映射也不行：应用端口映射只监听 IPv6，IPv4 下只能在浏览器通过应用域名访问。<b>局域网内不受此限制。</b></div></li>
+    </ul>
+  </div>
+
+  <nav class="toc" aria-label="页面目录">
+    <a href="#s1">1. 两个功能的分工</a>
+    <a href="#s2">2. 四种场景对照</a>
+    <a href="#s5">3. 操作位置与截图</a>
+    <a href="#s3">4. 公网穿透（打洞规则）怎么建</a>
+    <a href="#s4">5. 应用端口映射怎么建</a>
+    <a href="#s6">6. 常见问题</a>
+  </nav>
+
+  <section id="s1">
+    <h2><span class="num">1</span> 两个功能的分工</h2>
+    <p>这两项功能解决的问题不同，不能互相替代：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>对比项</th><th>添加公网穿透（打洞规则）</th><th>应用端口映射</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>解决的场景</b></td>
+            <td>让应用有一个独立域名，<b>外网浏览器</b>在 IPv4 / IPv6 下都能访问</td>
+            <td>在已有打洞规则的 <b>IPv6 地址</b>上暴露一个固定端口，让 <b>IPv6 下的飞牛 / NAS 界面能直接打开应用</b></td>
+          </tr>
+          <tr>
+            <td><b>对外入口</b></td>
+            <td>应用自己的入口域名<br><span class="inline-code">https://应用前缀.example.com</span>（Cloudflare 自动跳转）</td>
+            <td>所选打洞规则的 IPv6 中转域名 + 固定端口<br><span class="inline-code">https://应用前缀ipv6.example.com:固定端口</span></td>
+          </tr>
+          <tr>
+            <td><b>支持网络</b></td>
+            <td><span class="tag both">IPv4 + IPv6</span> 浏览器均可</td>
+            <td><span class="tag v6">仅 IPv6</span>，IPv4 不生效</td>
+          </tr>
+          <tr>
+            <td><b>公网端口</b></td>
+            <td>IPv4：natmap 自动打洞分配，<b>随机且可能变化</b>，不能手动固定；<br>IPv6：固定端口（默认同内网端口，可修改，地址变化端口不变）</td>
+            <td><b>固定端口</b>，手动填写并持久保存；明文 HTTP 访问会自动 301 跳转 HTTPS</td>
+          </tr>
+          <tr>
+            <td><b>单独使用</b></td>
+            <td>只建打洞规则：<b>IPv4 / IPv6 下都不能</b>在飞牛或其他 NAS 界面中直接打开应用</td>
+            <td>必须先有一条该应用的公网穿透规则，<b>不能空建</b>；它只负责 IPv6 固定端口入口</td>
+          </tr>
+          <tr>
+            <td><b>页面位置</b></td>
+            <td>左上角「添加公网穿透」按钮</td>
+            <td>其右侧「应用端口映射」按钮</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="hint blue"><b>记住：</b>「应用端口映射」不是替代打洞规则，而是在打洞规则的基础上，为 IPv6 的 NAS 应用内打开补一个<b>固定端口入口</b>。打洞规则本身提供应用独立域名，让 IPv4 / IPv6 浏览器都能访问。</div>
+  </section>
+
+  <section id="s2">
+    <h2><span class="num">2</span> 四种场景对照（按实际情况选择）</h2>
+    <div class="cards">
+      <div class="mini blue">
+        <div class="t"><span class="tag v4">IPv4</span> 浏览器访问应用</div>
+        <p><b>需要：</b>添加公网穿透（打洞规则）</p>
+        <p><b>访问方式：</b><span class="inline-code">https://应用前缀.example.com</span></p>
+        <p>Cloudflare 会自动跳到当前打洞端口；不用填动态端口，也不能把动态端口写死在应用里。</p>
+      </div>
+      <div class="mini green">
+        <div class="t"><span class="tag v6">IPv6</span> 浏览器访问应用</div>
+        <p><b>需要：</b>添加公网穿透（打洞规则），并填写 IPv6 固定外网端口</p>
+        <p><b>访问方式：</b>应用入口域名，或 <span class="inline-code">https://应用前缀ipv6.example.com:固定端口</span></p>
+        <p>IPv6 地址变化时端口不变，适合长期使用和填写到其他设备里。</p>
+      </div>
+      <div class="mini amber">
+        <div class="t"><span class="tag v6">IPv6</span> 飞牛 / 其他 NAS 界面直接打开应用</div>
+        <p><b>需要：</b>先建公网穿透（打洞规则）<b>＋ 再添加应用端口映射</b></p>
+        <p>只有打洞规则时，飞牛 / NAS 界面里无法直接打开应用；补齐应用端口映射后才能直接打开。</p>
+        <p>每个要在 IPv6 下直接打开的应用，都需要单独建立它自己的应用端口映射。</p>
+      </div>
+      <div class="mini red">
+        <div class="t"><span class="tag no">IPv4</span> 飞牛 / 其他 NAS 界面直接打开应用</div>
+        <p><b>结论：不支持。</b>无论是否添加应用端口映射，公网 IPv4 都不能在飞牛或其他 NAS 界面中直接打开应用。</p>
+        <p>原因：当前宽带没有固定公网 IPv4，打洞端口又是动态的，NAS 应用内无法固定；应用端口映射也只在 IPv6 上监听。</p>
+        <p>在局域网内（同一内网）不受此限制，可以随意直接访问。</p>
+      </div>
+    </div>
+    <div class="hint warn"><b>关于“单独为应用建多 IPv6 和打洞规则”：</b>每个应用单独建立它的 IPv6 条目（多 IPv6）和打洞规则后，这个应用就有了独立域名，IPv4 / IPv6 浏览器都能访问；但这只解决“域名访问”。如果在飞牛或其他 NAS 界面中直接打开应用，仍然必须再为它单独添加「应用端口映射」。</div>
+  </section>
+
+  <section id="s5">
+    <h2><span class="num">3</span> 操作位置与截图</h2>
+    <p>在「公网穿透」面板按钮行中：左边依次是 <b>添加公网穿透</b>、<b>应用端口映射</b>，后面是 <b>说明</b> 按钮（点击即可打开本说明页）。下方第一张表是公网穿透（打洞规则），第二张表是应用端口映射。</p>
+    <figure>
+      <a href="/static/tutorial/stun-guide-01.webp" target="_blank" rel="noopener"><img src="/static/tutorial/stun-guide-01.webp" alt="公网穿透页面截图，标注添加公网穿透按钮、应用端口映射按钮、说明按钮和打洞规则表格" loading="lazy"></a>
+      <figcaption><b>图 1：按钮与规则列表位置。</b>标注了「① 添加公网穿透（打洞规则）」「② 应用端口映射」「③ 说明按钮」「④ 打洞规则列表」。截图中的域名已打码处理；点击截图可放大查看。</figcaption>
+    </figure>
+  </section>
+
+  <section id="s3">
+    <h2><span class="num">4</span> 公网穿透（打洞规则）怎么建、端口怎么设</h2>
+    <div class="flow-note">
+      <b>打洞规则的链路：</b>
+      <div class="flow-steps">
+        <span>外网使用应用入口域名</span><i>→</i>
+        <span>Cloudflare Worker 自动跳转</span><i>→</i>
+        <span>IPv4：natmap 动态打洞端口 / IPv6：固定端口</span><i>→</i>
+        <span>内网应用 IP:端口</span>
+      </div>
+    </div>
+    <div class="steps">
+      <div class="step"><b>点击「添加公网穿透」。</b>每个应用单独建一条规则，备注写应用名方便识别。</div>
+      <div class="step"><b> HTTPS：</b>按应用情况勾选。勾选后外网入口默认使用 <span class="inline-code">443</span>；不勾选则走 <span class="inline-code">80</span> 明文入口。开启后外网统一用 HTTPS 访问。</div>
+      <div class="step"><b>外网地址：</b>填写应用前缀（小写字母、数字、中划线，不能带点；<span class="inline-code">stun</span>、<span class="inline-code">ipv6</span> 为保留前缀不能使用）。实际入口会显示为 <span class="inline-code">前缀.example.com</span>，端口选择对应入口端口（HTTPS 通常为 443）。</div>
+      <div class="step"><b>内网地址：</b>填写应用在局域网中的实际地址和端口，例如 <span class="inline-code">192.168.1.2:5666</span>。</div>
+      <div class="step"><b>IPv6 解析：</b>如需 IPv6 访问，选择这个应用对应的 IPv6 来源（多 IPv6 条目、WAN / 接口或手动地址）。想让每个应用使用独立 IPv6，可先到「多 IPv6」中为该应用新增并启用条目，再在这里选中它。</div>
+      <div class="step"><b>IPv6 外网端口：</b>默认会跟随内网端口（例如内网 5666，IPv6 外网端口也是 5666），可以手动修改；<b>推荐保持与内网端口一致</b>。端口固定保存，IPv6 地址变化时端口不变。如果与路由器自身服务、其他打洞规则或已有应用端口映射冲突，保存时会提示，换一个空闲端口即可（常用做法是同内网端口，冲突时 +1）。</div>
+      <div class="step"><b>IPv4 公网端口：</b>不需要也不能手动固定。natmap 会自动打洞并分配随机端口；重启规则，或修改内网目标 / HTTPS 后端口会变化。对外访问请始终使用应用入口域名，Cloudflare 会自动跳转到当前端口。</div>
+    </div>
+    <div class="hint green"><b>只建打洞规则能满足什么：</b>应用有独立域名，IPv4 / IPv6 浏览器都能通过该域名访问应用；但 IPv4 / IPv6 下都不能在飞牛或其他 NAS 界面中直接打开应用。需要在 IPv6 的 NAS 界面直接打开时，请继续添加「应用端口映射」。</div>
+    <figure>
+      <a href="/static/tutorial/stun-guide-03.webp" target="_blank" rel="noopener"><img src="/static/tutorial/stun-guide-03.webp" alt="添加公网穿透（打洞规则）弹窗截图，标注外网地址、内网地址、IPv6 解析和 IPv6 外网端口" loading="lazy"></a>
+      <figcaption><b>图 2：添加公网穿透（打洞规则）弹窗。</b>① 外网地址（应用独立域名入口）；② 内网应用地址:端口；③ IPv6 解析来源（多 IPv6 条目）；④ IPv6 外网端口（默认同内网端口，固定不变，冲突时保存会提示更换）。截图中的域名已打码处理。</figcaption>
+    </figure>
+  </section>
+
+  <section id="s4">
+    <h2><span class="num">5</span> 应用端口映射怎么建、端口怎么设</h2>
+    <p><b>前置条件：</b>先为该应用建好一条「公网穿透」规则。应用端口映射不能凭空新建域名，它必须复用已有打洞规则的 IPv6 中转域名和 IPv6 地址。</p>
+    <div class="flow-note">
+      <b>应用端口映射的链路：</b>
+      <div class="flow-steps">
+        <span>飞牛 / NAS 界面（IPv6 环境）</span><i>→</i>
+        <span>已有规则的 IPv6 中转域名 + 固定端口</span><i>→</i>
+        <span>内网应用 IP:端口</span>
+      </div>
+    </div>
+    <ul class="field-list">
+      <li><b>外网域名：</b>从下拉框选择已建好的公网穿透规则（例如 <span class="inline-code">NAS: nas.example.com</span>）。系统会自动使用它对应的 IPv6 中转域名（例如 <span class="inline-code">nasipv6.example.com</span>）在 IPv6 地址上监听端口。</li>
+      <li><b>固定端口：</b>填写该应用要用固定端口。建议与内网端口保持一致（例如 NAS 用 5666、小布网盘用 4567），方便在飞牛 / NAS 应用里记住和填写；如果提示端口已被占用，就换一个空闲端口（例如 +1）。保存后端口固定不变。</li>
+      <li><b>内网地址：</b>填写应用实际的局域网地址和端口，例如 <span class="inline-code">192.168.1.2:5666</span>。</li>
+      <li><b>协议与跳转：</b>仅 IPv6 访问生效；外网 HTTP 明文访问会自动 <span class="inline-code">301</span> 跳转到 HTTPS；保存后自动放行防火墙端口并刷新 Nginx，不影响原有打洞规则。</li>
+    </ul>
+    <div class="hint warn"><b>端口怎么选：</b>优先“内网端口原样使用”；冲突时换其它空闲端口（比如内网端口 +1），并确认飞牛 / NAS 应用里填写的端口与这里的固定端口一致。不同 IPv6 条目（不同中转域名）可以使用相同端口，互不冲突；同一 IPv6 地址上的同一端口只能有一条监听规则。</div>
+    <div class="hint red"><b>IPv4 提醒：</b>应用端口映射只在 IPv6 地址上监听，IPv4 公网环境下不生效。即使添加了应用端口映射，IPv4 也不能在飞牛 / 其他 NAS 界面中直接打开应用；IPv4 只能用浏览器通过应用域名访问。局域网内不受此限制。</div>
+    <div class="grid2">
+      <figure>
+        <a href="/static/tutorial/stun-guide-02.webp" target="_blank" rel="noopener"><img src="/static/tutorial/stun-guide-02.webp" alt="添加应用端口映射弹窗截图，标注外网域名、固定端口、内网地址和端口" loading="lazy"></a>
+        <figcaption><b>图 3：添加应用端口映射弹窗。</b>① 外网域名（选择已有公网穿透规则，系统自动使用其 IPv6 中转域名）；② 固定端口（建议与内网端口一致，冲突时换空闲端口）；③ 内网应用地址:端口。仅 IPv6 访问生效，截图中的域名已打码处理。</figcaption>
+      </figure>
+      <figure>
+        <a href="/static/tutorial/stun-guide-04.webp" target="_blank" rel="noopener"><img src="/static/tutorial/stun-guide-04.webp" alt="应用端口映射列表截图，标注入口、内网目标和运行状态" loading="lazy"></a>
+        <figcaption><b>图 4：应用端口映射列表。</b>① 应用端口映射的 IPv6 固定入口（域名:固定端口）；② 内网目标；③ 运行状态。可编辑、停用或删除；仅 IPv6 访问生效。截图中的域名已打码处理。</figcaption>
+      </figure>
+    </div>
+  </section>
+
+
+  <section id="s6">
+    <h2><span class="num">6</span> 常见问题</h2>
+    <div class="faq">
+      <details open>
+        <summary>浏览器用应用域名能打开，为什么飞牛 / NAS 界面里直接打开应用打不开？</summary>
+        <p>只建打洞规则时，应用域名是由 Cloudflare 跳转到动态端口的，适合浏览器访问；飞牛 / NAS 的应用界面不会走这套跳转，需要该应用对应的 IPv6 地址上有一个固定端口。先为该应用添加「应用端口映射」（入口选择它的打洞规则），然后在 IPv6 环境下再在飞牛 / NAS 界面中打开即可。</p>
+      </details>
+      <details>
+        <summary>为什么 IPv4 怎么都不行？</summary>
+        <p>当前宽带没有可用的固定公网 IPv4，natmap 的 IPv4 端口是随机且会变化的，无法固定给 NAS 应用内使用；「应用端口映射」也只做 IPv6 固定端口监听。所以公网 IPv4 下只能在浏览器通过应用独立域名访问，不能在飞牛或其他 NAS 界面中直接打开。同一个局域网内不受此限制。</p>
+      </details>
+      <details>
+        <summary>给应用单独建了多 IPv6 和打洞规则，为什么还不能在 NAS 里直接打开？</summary>
+        <p>单独建多 IPv6 和打洞规则，只是让该应用拥有独立域名，IPv4 / IPv6 浏览器都能访问。飞牛或其他 NAS 界面要直接打开应用，还要额外为该应用建立「应用端口映射」，把 IPv6 中转域名上的固定端口映射到应用。只建打洞规则，IPv4 / IPv6 下都不能在 NAS 界面中直接打开应用。</p>
+      </details>
+      <details>
+        <summary>打洞规则 IPv4 端口为什么每次都变？能固定吗？</summary>
+        <p>IPv4 是运营商 CGNAT 下的 natmap 打洞端口，由 NAT 随机分配；重启规则或修改内网目标、HTTPS 后会重新打洞，端口会变化，不能手动固定。对外统一使用应用入口域名（Cloudflare 自动跳转）即可。IPv6 外网端口是固定的，不会随地址变化。</p>
+      </details>
+      <details>
+        <summary>应用端口映射的固定端口填什么？</summary>
+        <p>优先填与内网应用端口相同的端口（如 NAS 5666、小布网盘 4567）；如果保存时提示端口冲突，就换成其它空闲端口（例如 +1）。修改后，飞牛 / NAS 应用里使用的端口要和这里保持一致。不同中转域名（不同 IPv6 地址）上可以复用同一个端口号。</p>
+      </details>
+    </div>
+    <div class="hint blue" style="margin-top:16px">本页是静态说明页面，仅解释功能与配置规则，不会自动修改任何配置。实际配置请返回公网穿透页面操作。</div>
+  </section>
+</main>
+
+<footer>
+  <div>小布的网络设置 · 应用端口映射说明</div>
+  <div style="margin-top:4px">公网穿透 / 应用端口映射 / 飞牛与其他 NAS 应用内访问 · 静态说明页</div>
+</footer>
+</body>
+</html>

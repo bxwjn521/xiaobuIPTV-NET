@@ -142,6 +142,8 @@ th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--border);fo
 #panel-stun table th{background:#e8e8e8;white-space:nowrap}
 #panel-stun table td{overflow-wrap:break-word;word-break:break-word}
 #panel-stun table td:nth-child(4),#panel-stun table td:nth-child(5),#panel-stun table td:last-child{white-space:nowrap}
+#panel-stun #stunFwdTable{min-width:900px}
+#panel-stun #stunFwdTable td:nth-child(5){white-space:normal}
 #panel-stun table th:last-child,#panel-stun table td:last-child{border-right:none}
 /* WireGuard 面板 */
 #panel-wg table{width:100%;min-width:1000px;table-layout:fixed;background:#f5f5f5;border-radius:10px;overflow:hidden;border:1px solid #e0e0e0;margin-top:0}
@@ -630,7 +632,11 @@ label{font-size:13px;color:var(--text2);display:block;margin-bottom:4px}
     </div>
 
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:4px">
-      <button class="btn btn-primary" onclick="openAddStun()">添加公网穿透</button>
+      <div style="display:flex;gap:10px">
+        <button class="btn btn-primary" onclick="openAddStun()">添加公网穿透</button>
+        <button class="btn btn-primary" onclick="openAddStunFwd()">应用端口映射</button>
+        <button class="btn btn-success" onclick="openStunFwdGuide()">说明</button>
+      </div>
       <div style="display:flex;gap:10px">
         <button class="btn btn-success" onclick="refreshStun(true)">刷新</button>
         <button class="btn btn-danger" onclick="stunRestartAll()">全部重启</button>
@@ -642,6 +648,14 @@ label{font-size:13px;color:var(--text2);display:block;margin-bottom:4px}
       <colgroup><col style="width:10%"><col style="width:17%"><col style="width:15%"><col style="width:7%"><col style="width:10%"><col style="width:19%"><col style="width:22%"></colgroup>
       <thead><tr><th>备注 <span class="sort-arrow" id="stunSortRemark" onclick="toggleStunSort('remark')" title="排序备注" style="cursor:pointer">▾</span></th><th>外网访问域名 <span class="sort-arrow" id="stunSortDomain" onclick="toggleStunSort('domain')" title="排序外网访问域名" style="cursor:pointer">▾</span></th><th>内网目标 <span class="sort-arrow" id="stunSortTarget" onclick="toggleStunSort('target')" title="排序内网目标" style="cursor:pointer">▾</span></th><th>协议 <span class="sort-arrow" id="stunSortProtocol" onclick="toggleStunSort('protocol')" title="排序协议" style="cursor:pointer">▾</span></th><th title="公网端口由 natmap 自动分配，重启规则或修改内网目标/HTTPS 后会变化">当前端口 <span class="sort-arrow" id="stunSortPort" onclick="toggleStunSort('port')" title="排序当前端口" style="cursor:pointer">▾</span></th><th>状态 <span class="sort-arrow" id="stunSortStatus" onclick="toggleStunSort('status')" title="排序状态" style="cursor:pointer">▾</span></th><th>操作</th></tr></thead>
       <tbody id="stunBody"><tr><td colspan="7" style="text-align:center;color:#888;height:72px;vertical-align:middle">加载中...</td></tr></tbody>
+    </table></div>
+
+    <div style="font-size:14px;font-weight:600;margin:18px 0 4px">应用端口映射</div>
+    <div style="font-size:12px;color:#888;margin-bottom:6px">在已有规则的 IPv6 中转域名上监听固定端口（如 nasipv6.bxwjn.cn:4567 → 192.168.1.2:4567），明文 HTTP 自动 301 跳转 HTTPS；仅 IPv6 访问生效，不影响现有打洞规则。IPv6 下要让飞牛等 NAS 界面直接打开应用，需要在这里添加应用端口映射。</div>
+    <div style="overflow-x:auto;min-height:90px"><table id="stunFwdTable">
+      <colgroup><col style="width:12%"><col style="width:23%"><col style="width:16%"><col style="width:8%"><col style="width:24%"><col style="width:17%"></colgroup>
+      <thead><tr><th>备注</th><th>IPv6 固定入口</th><th>内网目标</th><th>协议</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="stunFwdBody"><tr><td colspan="6" style="text-align:center;color:#888;height:72px;vertical-align:middle">加载中...</td></tr></tbody>
     </table></div>
   </div>
 
@@ -898,6 +912,8 @@ label{font-size:13px;color:var(--text2);display:block;margin-bottom:4px}
       <div style="font-size:15px;font-weight:600;margin-bottom:4px">⬇️ 导入备份</div>
       <div style="font-size:12px;color:#b45309;background:#fef3c7;border:1px solid #fcd34d;border-radius:8px;padding:8px 12px;margin:10px 0 14px;line-height:1.7">
         ⚠️ 导入会<b>覆盖</b>当前对应的分类配置（备份里没有的分类保持不变）。<br>
+        备份分类按左侧顺序包含：OpenClash设置、DHCP、多IPv6地址、DDNS、端口转发、IPv4公网穿透、WireGuard、反向代理、SSL证书、SMB共享、IPV6设置。<br>
+        <b>公网穿透（含打洞规则、应用端口映射）会先清空当前全部规则与配置，再按备份内容完整覆盖。</b><br>
         备份文件包含 DDNS / SSL / Cloudflare 等账号凭据，以及 WireGuard 服务端与客户端私钥、预共享密钥，请只导入自己信任的文件并妥善保管。
       </div>
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -975,8 +991,8 @@ label{font-size:13px;color:var(--text2);display:block;margin-bottom:4px}
     </div>
   </div>
 </div>
-<script src="/static/js/app.js?v=1.79.25"></script>
-<script src="/static/js/stun.js?v=1.0.54"></script>
+<script src="/static/js/app.js?v=1.79.28"></script>
+<script src="/static/js/stun.js?v=1.0.59"></script>
 <script src="/static/js/qrcode.js?v=1.4.4"></script>
 <script src="/static/js/wireguard.js?v=1.5.5"></script>
 <script src="/static/js/update.js?v=20261220c"></script>

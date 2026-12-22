@@ -16,6 +16,7 @@
 导入为"全量覆盖"模式: 备份里有的分类会用备份内容替换当前内容。
 """
 import base64
+import copy
 import json
 import os
 import re
@@ -220,7 +221,49 @@ def _collect_stun():
     return json.loads(json.dumps(cfg, ensure_ascii=False))
 
 
+def _collect_share():
+    """导出 SMB共享/共享目录配置: SMB挂载 + 分享链接 token + 系统SMB开关."""
+    from . import share as share_mod
+    from . import smb_ctrl
+    mounts = []
+    raw_shares = share_mod._load(share_mod.SHARES_FILE, [])
+    if isinstance(raw_shares, list):
+        for s in raw_shares:
+            if not isinstance(s, dict):
+                continue
+            mounts.append({
+                "name": s.get("name", ""),
+                "remark": s.get("remark", ""),
+                "server": s.get("server", ""),
+                "share": s.get("share", ""),
+                "username": s.get("username", ""),
+                "password": s.get("password", ""),
+                "mount_point": s.get("mount_point", ""),
+                "enabled": bool(s.get("enabled", True)),
+                "options": s.get("options", ""),
+            })
+    tokens = []
+    raw_tokens = share_mod._load(share_mod.TOKENS_FILE, [])
+    if isinstance(raw_tokens, list):
+        for t in raw_tokens:
+            if isinstance(t, dict):
+                tokens.append(copy.deepcopy(t))
+    system_smb = {"enabled": False}
+    try:
+        system_smb = {"enabled": bool(smb_ctrl._occupied() or smb_ctrl._auto_start())}
+    except Exception as e:
+        log.warning(f"读取系统 SMB 状态失败: {e}")
+    return {"mounts": mounts, "tokens": tokens, "system_smb": system_smb}
+
+
+def _collect_ipv6_mode():
+    """导出 IPV6设置: 当前 IPv6 模式(pd/nat/relay/half/off)."""
+    from . import ipv6_mode
+    return {"mode": ipv6_mode.detect_current_mode()}
+
+
 async def _collect_all(include_cert_files=True):
+    # sections 顺序与页面左侧分类顺序一致
     sections = {}
     try:
         sections["openclash"] = _collect_openclash()
@@ -248,6 +291,16 @@ async def _collect_all(include_cert_files=True):
         log.error(f"采集端口转发失败: {e}")
         sections["portfwd"] = []
     try:
+        sections["stun"] = _collect_stun()
+    except Exception as e:
+        log.error(f"采集 IPv4公网穿透配置失败: {e}")
+        sections["stun"] = {}
+    try:
+        sections["wireguard"] = _collect_wireguard()
+    except Exception as e:
+        log.error(f"采集 WireGuard 配置失败: {e}")
+        sections["wireguard"] = {}
+    try:
         sections["rp"] = _anon_sections("xiaobunet", "rprule")
     except Exception as e:
         log.error(f"采集反向代理失败: {e}")
@@ -258,15 +311,15 @@ async def _collect_all(include_cert_files=True):
         log.error(f"采集 SSL 证书失败: {e}")
         sections["cert"] = {}
     try:
-        sections["wireguard"] = _collect_wireguard()
+        sections["share"] = _collect_share()
     except Exception as e:
-        log.error(f"采集 WireGuard 配置失败: {e}")
-        sections["wireguard"] = {}
+        log.error(f"采集 SMB共享配置失败: {e}")
+        sections["share"] = {}
     try:
-        sections["stun"] = _collect_stun()
+        sections["ipv6"] = _collect_ipv6_mode()
     except Exception as e:
-        log.error(f"采集 IPv4公网穿透配置失败: {e}")
-        sections["stun"] = {}
+        log.error(f"采集 IPV6设置失败: {e}")
+        sections["ipv6"] = {}
     return {
         "app": "xiaobu-net",
         "format": FORMAT_NAME,
@@ -286,6 +339,8 @@ def _counts(data):
     ce = s.get("cert") or {}
     wgc = s.get("wireguard") or {}
     stn = s.get("stun") or {}
+    sh = s.get("share") or {}
+    v6 = s.get("ipv6") or {}
     return {
         "openclash": {
             "rules": len(oc.get("rules") or []),
@@ -303,19 +358,25 @@ def _counts(data):
             "accounts": len(dn.get("accounts") or {}),
         },
         "portfwd": len(s.get("portfwd") or []),
-        "rp": len(s.get("rp") or []),
-        "cert": {
-            "certs": len(ce.get("certs") or []),
-            "accounts": len(ce.get("accounts") or {}),
+        "stun": {
+            "tunnels": len(stn.get("tunnels") or []),
+            "cloudflare": bool((stn.get("cloudflare") or {}).get("token")),
         },
         "wireguard": {
             "peers": len(wgc.get("peers") or []),
             "enabled": bool((wgc.get("settings") or {}).get("enabled")),
         },
-        "stun": {
-            "tunnels": len(stn.get("tunnels") or []),
-            "cloudflare": bool((stn.get("cloudflare") or {}).get("token")),
+        "rp": len(s.get("rp") or []),
+        "cert": {
+            "certs": len(ce.get("certs") or []),
+            "accounts": len(ce.get("accounts") or {}),
         },
+        "share": {
+            "mounts": len(sh.get("mounts") or []),
+            "tokens": len(sh.get("tokens") or []),
+            "system_smb": bool((sh.get("system_smb") or {}).get("enabled")),
+        },
+        "ipv6": {"mode": v6.get("mode") or ""},
     }
 
 
@@ -893,7 +954,8 @@ async def _import_wireguard(sec):
 
 
 async def _import_stun(sec):
-    """恢复 IPv4公网穿透完整配置: Cloudflare 接入 / 全局设置 / 全部规则."""
+    """恢复 IPv4公网穿透完整配置: 先清空当前所有规则(打洞/应用端口映射/监听),
+    再按备份内容完整覆盖 Cloudflare 接入 / 全局设置 / 打洞规则 / 应用端口映射。"""
     warns = []
     if not isinstance(sec, dict):
         return ["IPv4公网穿透备份内容格式无效"]
@@ -905,16 +967,9 @@ async def _import_stun(sec):
     try:
         from . import stun as stun_mod
         stun_mod._ensure_dirs()
-        old_cfg = stun_mod._load_cfg()
-        for t in old_cfg.get("tunnels") or []:
-            if not isinstance(t, dict) or not t.get("id"):
-                continue
-            try:
-                stun_mod._stop_tunnel(t, close_fw=True, delete_kv=False)
-            except Exception as e:
-                warns.append(f"停止旧规则 {t.get('remark') or t.get('id')}: {e}")
 
-        cfg = stun_mod._merge_cfg(raw)
+        # 先在内存中整理好备份配置, 确认可解析后再清空旧规则
+        cfg = stun_mod._merge_cfg(copy.deepcopy(raw))
         tunnels = []
         seen_ids = set()
         for i, t in enumerate(cfg.get("tunnels") or []):
@@ -928,62 +983,238 @@ async def _import_stun(sec):
             t["enabled"] = _truthy(t.get("enabled", True), True)
             tunnels.append(t)
         cfg["tunnels"] = tunnels
-        stun_mod._save_cfg(cfg)
-        cfg = stun_mod._load_cfg()
 
-        with stun_mod._lock:
-            stun_mod._rt.clear()
-            stun_mod._provisioning_ids.clear()
-            stun_mod._overview.update(public_ip="", last_wan_change=0)
-        try:
-            for f in stun_mod.EVENTS_DIR.glob("*.event"):
-                f.unlink()
-        except Exception:
-            pass
-        try:
-            stun_mod._sync_v6_firewall(cfg, reload=True)
-        except Exception as e:
-            warns.append(f"IPv6 防火墙同步: {e}")
-        try:
-            stun_mod._sync_https_proxy()
-        except Exception as e:
-            warns.append(f"HTTPS/IPv6 代理同步: {e}")
+        # 应用端口映射也按备份全量覆盖(备份没有 ipv6_forwards 时 _merge_cfg 默认为空列表)
+        fwds = []
+        seen_fids = set()
+        for i, f in enumerate(cfg.get("ipv6_forwards") or []):
+            if not isinstance(f, dict):
+                continue
+            f = copy.deepcopy(f)
+            fid = str(f.get("id") or "").strip()
+            if not fid or fid in seen_fids:
+                fid = "f" + str(int(time.time() * 1000)) + str(i)
+            f["id"] = fid
+            seen_fids.add(fid)
+            f["enabled"] = _truthy(f.get("enabled", True), True)
+            fwds.append(f)
+        cfg["ipv6_forwards"] = fwds
+        # 备份恢复保持备份里的 IPv6 端口原样, 不触发一次性端口迁移改写
+        cfg.setdefault("settings", {})["ipv6_port_fixed_migrated"] = True
 
-        enabled = [t for t in tunnels if t.get("enabled")]
-        cf_ready = stun_mod._cf_ready(cfg)
-        for t in enabled:
-            stun_mod._rt_update(
-                t["id"],
-                cf_entry_ready=False,
-                status="配置中",
-                last_error="",
-                sync_error="",
-                next_start_at=0,
-                pid=0,
-            )
-        if enabled and not cf_ready:
-            for t in enabled:
-                stun_mod._rt_update(t["id"], status="未配置 Cloudflare", last_error="Cloudflare 未配置")
-            warns.append("Cloudflare 未配置，已恢复规则配置但未启动打洞")
-        stun_mod._save_state()
-        if enabled and cf_ready:
-            for t in enabled:
-                tid = t["id"]
-                with stun_mod._lock:
-                    stun_mod._provisioning_ids.add(tid)
-                threading.Thread(
-                    target=stun_mod._provision_tunnel_async,
-                    args=(tid, False),
-                    daemon=True,
-                    name=f"stun-provision-{tid}",
-                ).start()
+        old_cfg = stun_mod._load_cfg()
+        old_tunnels = [copy.deepcopy(t) for t in (old_cfg.get("tunnels") or []) if isinstance(t, dict)]
+        stun_mod._importing = True
         try:
-            stun_mod._log(f"[IPv4公网穿透] 备份导入: {len(tunnels)} 条规则, Cloudflare 接入配置已恢复")
-        except Exception:
-            pass
+            # 1) 清空当前规则: 停止所有旧打洞规则并关闭旧防火墙绑定端口
+            for t in old_tunnels:
+                try:
+                    stun_mod._stop_tunnel(t, close_fw=True, delete_kv=False)
+                except Exception as e:
+                    warns.append(f"停止旧规则 {t.get('remark') or t.get('id')}: {e}")
+
+            # 清空旧 STUN nginx(含 IPv4 HTTPS / IPv6 监听 / 旧应用端口映射), 确保旧规则立即失效
+            try:
+                stun_mod._clear_https_proxy()
+            except Exception as e:
+                warns.append(f"停止旧 HTTPS/IPv6 代理: {e}")
+
+            # 清空旧事件队列与运行态
+            try:
+                for f in stun_mod.EVENTS_DIR.glob("*.event"):
+                    f.unlink()
+            except Exception:
+                pass
+            with stun_mod._lock:
+                stun_mod._rt.clear()
+                stun_mod._provisioning_ids.clear()
+                stun_mod._overview.update(public_ip="", last_wan_change=0)
+
+            # 2) 按备份内容全量覆盖配置(旧设置/旧规则/旧应用端口映射全部替换)
+            stun_mod._save_cfg(cfg)
+            cfg = stun_mod._load_cfg()
+            tunnels = cfg.get("tunnels") or []
+            fwds = cfg.get("ipv6_forwards") or []
+
+            # 3) 旧规则中已不在备份里的 Cloudflare 资源后台清理
+            try:
+                stun_mod._cleanup_replaced_tunnels_async(old_cfg, old_tunnels)
+            except Exception as e:
+                warns.append(f"旧规则云端清理: {e}")
+
+            # 4) 按新配置重建 IPv6 防火墙(回收旧端口)与 HTTPS/IPv6/应用端口映射代理
+            try:
+                stun_mod._sync_v6_firewall(cfg, reload=True)
+            except Exception as e:
+                warns.append(f"IPv6 防火墙同步: {e}")
+            try:
+                stun_mod._sync_https_proxy()
+            except Exception as e:
+                warns.append(f"HTTPS/IPv6 代理同步: {e}")
+
+            # 5) 初始化新规则运行态并重新启动打洞
+            enabled = [t for t in tunnels if t.get("enabled")]
+            cf_ready = stun_mod._cf_ready(cfg)
+            for t in enabled:
+                stun_mod._rt_update(
+                    t["id"],
+                    cf_entry_ready=False,
+                    status="配置中",
+                    last_error="",
+                    sync_error="",
+                    next_start_at=0,
+                    pid=0,
+                )
+            if enabled and not cf_ready:
+                for t in enabled:
+                    stun_mod._rt_update(t["id"], status="未配置 Cloudflare", last_error="Cloudflare 未配置")
+                warns.append("Cloudflare 未配置，已恢复规则配置但未启动打洞")
+            stun_mod._save_state()
+            if enabled and cf_ready:
+                for t in enabled:
+                    tid = t["id"]
+                    with stun_mod._lock:
+                        stun_mod._provisioning_ids.add(tid)
+                    threading.Thread(
+                        target=stun_mod._provision_tunnel_async,
+                        args=(tid, False),
+                        daemon=True,
+                        name=f"stun-provision-{tid}",
+                    ).start()
+            try:
+                stun_mod._log(
+                    f"[IPv4公网穿透] 备份导入: 已清空当前规则并覆盖为备份内容"
+                    f"（打洞规则 {len(tunnels)} 条，应用端口映射 {len(fwds)} 条）"
+                )
+            except Exception:
+                pass
+        finally:
+            stun_mod._importing = False
     except Exception as e:
         warns.append(str(e))
     return warns
+
+
+async def _import_share(sec):
+    """恢复 SMB共享/共享目录配置: SMB挂载 / 分享链接 token / 系统SMB开关。"""
+    warns = []
+    if not isinstance(sec, dict):
+        return ["SMB共享备份内容格式无效"]
+    raw_mounts = sec.get("mounts")
+    if not isinstance(raw_mounts, list):
+        return ["SMB共享备份内容缺少 mounts"]
+    from . import share as share_mod
+    from . import smb_ctrl
+
+    # 先整理备份里的挂载(只保留合法条目), 再清空当前 SMB 挂载
+    mounts = []
+    seen_names = set()
+    for i, m in enumerate(raw_mounts):
+        if not isinstance(m, dict):
+            continue
+        name = str(m.get("name") or "").strip()
+        if not re.match(r"^[a-zA-Z0-9_-]{1,32}$", name):
+            warns.append(f"SMB挂载名称无效已跳过: {name or i}")
+            continue
+        if name in seen_names:
+            warns.append(f"SMB挂载名称重复已跳过: {name}")
+            continue
+        server = str(m.get("server") or "").strip()
+        if not server.startswith("//"):
+            warns.append(f"SMB挂载 {name} 服务器格式无效已跳过")
+            continue
+        share_name = str(m.get("share") or "").strip()
+        if not share_name:
+            warns.append(f"SMB挂载 {name} 共享名为空已跳过")
+            continue
+        seen_names.add(name)
+        mounts.append({
+            "name": name,
+            "remark": str(m.get("remark") or ""),
+            "server": server,
+            "share": share_name,
+            "username": str(m.get("username") or ""),
+            "password": str(m.get("password") or ""),
+            "mount_point": f"{share_mod.FSTAB_MOUNT_PREFIX}{name}",
+            "enabled": _truthy(m.get("enabled", True), True),
+            "options": str(m.get("options") or ""),
+        })
+
+    raw_tokens = sec.get("tokens")
+    tokens = []
+    if isinstance(raw_tokens, list):
+        for t in raw_tokens:
+            if isinstance(t, dict) and t.get("token"):
+                tokens.append(copy.deepcopy(t))
+    elif raw_tokens is not None:
+        warns.append("分享链接备份内容格式无效, 已忽略")
+
+    # 清空当前 SMB 挂载: 卸载旧挂载点
+    old_shares = share_mod._load(share_mod.SHARES_FILE, [])
+    for s in (old_shares if isinstance(old_shares, list) else []):
+        if not isinstance(s, dict):
+            continue
+        mp = s.get("mount_point") or f"{share_mod.FSTAB_MOUNT_PREFIX}{s.get('name', '')}"
+        if not mp:
+            continue
+        try:
+            if share_mod._mount_point_exists(mp):
+                share_mod._do_umount(mp)
+            share_mod._rmdir_quiet(mp)
+        except Exception as e:
+            warns.append(f"清理旧SMB挂载 {s.get('name') or mp}: {e}")
+    try:
+        share_mod._mount_retry.clear()
+    except Exception:
+        pass
+
+    # 写入备份的 SMB 挂载 / 分享链接, 重建 fstab, 后台重新挂载
+    share_mod._save(share_mod.SHARES_FILE, mounts)
+    share_mod._save(share_mod.TOKENS_FILE, tokens)
+    try:
+        share_mod._rewrite_fstab(mounts)
+    except Exception as e:
+        warns.append(f"重建 fstab: {e}")
+    try:
+        await share_mod.apply_smb()
+    except Exception as e:
+        warns.append(f"启动 SMB 挂载: {e}")
+
+    # 恢复系统 SMB(samba4) 开关状态(如有记录)
+    sys_smb = sec.get("system_smb")
+    if isinstance(sys_smb, dict) and "enabled" in sys_smb:
+        want = _truthy(sys_smb.get("enabled"), False)
+        try:
+            cur = bool(smb_ctrl._occupied() or smb_ctrl._auto_start())
+            if cur != want:
+                res = smb_ctrl.apply_enabled(want)
+                if bool(res.get("enabled")) != want:
+                    warns.append(f"系统 SMB 服务状态恢复未完全生效: {res.get('detail', '')}")
+        except Exception as e:
+            warns.append(f"系统 SMB 服务状态恢复失败: {e}")
+    return warns
+
+
+async def _import_ipv6_mode(sec):
+    """恢复 IPV6设置: 应用备份里的 IPv6 模式(pd/nat/relay/half/off)。"""
+    mode = None
+    if isinstance(sec, str):
+        mode = sec
+    elif isinstance(sec, dict):
+        mode = sec.get("mode")
+    valid = ("pd", "nat", "relay", "half", "off")
+    if mode not in valid:
+        return [f"IPv6 模式备份内容无效: {mode!r}"]
+    try:
+        from . import ipv6_mode
+        if ipv6_mode.detect_current_mode() == mode:
+            return []
+        res = ipv6_mode.apply_mode(mode)
+        if not isinstance(res, dict) or not res.get("success"):
+            return [(res or {}).get("message") or f"应用 IPv6 模式失败: {mode}"]
+    except Exception as e:
+        return [str(e)]
+    return []
 
 
 # ==================================================================
@@ -1020,7 +1251,8 @@ async def backup_import(body: dict):
     if not isinstance(sections, dict):
         # 兼容直接给出分类字段的旧格式
         sections = {k: v for k, v in body.items()
-                    if k in ("openclash", "dhcp", "multiipv6", "ddns", "portfwd", "rp", "cert", "wireguard", "stun")}
+                    if k in ("openclash", "dhcp", "multiipv6", "ddns", "portfwd", "stun",
+                             "wireguard", "rp", "cert", "share", "ipv6")}
     if not sections:
         raise HTTPException(400, "备份文件里没有可导入的配置")
 
@@ -1051,9 +1283,12 @@ async def backup_import(body: dict):
     await run("multiipv6", "多IPv6地址", _import_multiipv6)
     await run("ddns", "DDNS", _import_ddns)
     await run("portfwd", "端口转发", _import_portfwd)
-    await run("rp", "反向代理", _import_rp)
-    await run("wireguard", "WireGuard", _import_wireguard)
     await run("stun", "IPv4公网穿透", _import_stun)
+    await run("wireguard", "WireGuard", _import_wireguard)
+    await run("rp", "反向代理", _import_rp)
+    await run("share", "SMB共享", _import_share)
+    # IPv6 模式放最后(切换会重载网络/odhcpd/dnsmasq)
+    await run("ipv6", "IPV6设置", _import_ipv6_mode)
 
     # 统一同步防火墙(端口转发/反向代理端口放行)
     try:
@@ -1071,9 +1306,16 @@ async def backup_import(body: dict):
     msg = "导入完成" if all_ok else "导入完成, 但有部分项目失败, 请查看详情"
     if oc_restarting:
         msg += "；OpenClash 正在后台重启"
-    log.info(f"备份导入完成: {results}")
+    # 结果按页面左侧分类顺序返回
+    order = ("openclash", "dhcp", "multiipv6", "ddns", "portfwd", "stun",
+             "wireguard", "rp", "cert", "share", "ipv6")
+    ordered_results = {k: results[k] for k in order if k in results}
+    for k, v in results.items():
+        if k not in ordered_results:
+            ordered_results[k] = v
+    log.info(f"备份导入完成: {ordered_results}")
     return {
         "success": all_ok,
         "message": msg,
-        "data": {"results": results, "warnings": warnings},
+        "data": {"results": ordered_results, "warnings": warnings},
     }

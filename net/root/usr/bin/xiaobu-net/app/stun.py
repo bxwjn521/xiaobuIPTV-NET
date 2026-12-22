@@ -78,11 +78,21 @@ DEFAULT_CFG = {
     },
     "settings": {
         "wan_iface": "",
-        "stun_host": "stun.nextcloud.com",
+        "stun_host": "stun.chat.bilibili.com",
         "stun_port": 3478,
         "stun_fallbacks": [
-            {"host": "stun.voip.blackberry.com", "port": 3478},
+            {"host": "stun.hitv.com", "port": 3478},
+            {"host": "stun.miwifi.com", "port": 3478},
+            {"host": "stun.bethesda.net", "port": 3478},
+            {"host": "stun.siplogin.de", "port": 3478},
+            {"host": "stun.hot-chilli.net", "port": 3478},
+            {"host": "stun.files.fm", "port": 3478},
+            {"host": "stun.threema.ch", "port": 3478},
+            {"host": "stun.sonetel.net", "port": 3478},
+            {"host": "stun.signalwire.com", "port": 3478},
+            {"host": "stun.frozenmountain.com", "port": 3478},
             {"host": "stun.sip.us", "port": 3478},
+            {"host": "stun.voip.blackberry.com", "port": 3478},
         ],
         "http_keepalive": "223.6.6.6:80",
         "keepalive": 10,
@@ -90,6 +100,8 @@ DEFAULT_CFG = {
         "bind_port_max": 59999,
     },
     "tunnels": [],
+    # 应用端口映射规则: 独立于打洞规则, 监听已有 IPv6 中转域名解析出的地址上的固定端口
+    "ipv6_forwards": [],
 }
 
 _lock = threading.RLock()
@@ -98,7 +110,7 @@ _proc_lock = threading.Lock()
 _https_lock = threading.Lock()
 _cert_ensure_lock = threading.Lock()
 # 打孔超时兜底: natmap 进程存活但超过该时间仍没有公网映射时自动重启
-STUN_PUNCH_TIMEOUT = 90
+STUN_PUNCH_TIMEOUT = 10
 # 健康检查自愈: natmap 进程存活但保活失败(绑定端口未监听)时, 连续多次失败后自动换端口重启
 STUN_HEALTH_FAIL_THRESHOLD = 2
 STUN_HEALTH_RESTART_COOLDOWN = 60
@@ -107,6 +119,7 @@ STUN_HEALTH_RESTART_BACKOFF_MAX = 300
 _fw_reload_lock = threading.Lock()
 _fw_reload_pending = False
 _start_tunnel_active = False
+_importing = False
 _https_last_sig = ""
 _https_last_msg = ""
 _last_https_check = 0
@@ -185,6 +198,9 @@ def _merge_cfg(raw):
     tun = raw.get("tunnels")
     if isinstance(tun, list):
         cfg["tunnels"] = tun
+    fwds = raw.get("ipv6_forwards")
+    if isinstance(fwds, list):
+        cfg["ipv6_forwards"] = [x for x in fwds if isinstance(x, dict)]
     return cfg
 
 
@@ -588,18 +604,31 @@ def _allocate_ipv6_ext_port(cfg, exclude_id=None, ip6=""):
     raise RuntimeError("没有可用的 IPv6 外网端口(55000-65535)")
 
 
-def _ensure_tunnel_ipv6_port(tunnel, cfg, ip6=""):
-    """确保规则已有 IPv6 外网端口; 返回端口号(不需要时为 0)"""
+def _ensure_tunnel_ipv6_port(tunnel, cfg, ip6="", strict_target=False):
+    """确保规则已有有效 IPv6 外网端口; 返回端口号(不需要时为 0)。
+    缺省/无效时优先绑定与内网 target_port 相同的端口, 该端口不可用时回退随机高位端口;
+    strict_target=True 时要求必须绑定内网端口, 冲突则抛错。"""
     if not tunnel.get("ipv6_source"):
         return 0
     try:
         p = int(tunnel.get("ipv6_ext_port") or 0)
     except Exception:
         p = 0
-    if IPV6_EXT_PORT_MIN <= p <= IPV6_EXT_PORT_MAX:
+    if 1 <= p <= 65535:
         return p
     if not ip6:
         ip6 = _resolve_tunnel_ipv6(tunnel)
+    try:
+        target_port = int(tunnel.get("target_port") or 0)
+    except Exception:
+        target_port = 0
+    if ip6 and 1 <= target_port <= 65535:
+        ok_t, err_t = _ipv6_target_port_available(cfg, ip6, target_port, exclude_id=tunnel.get("id"))
+        if ok_t:
+            tunnel["ipv6_ext_port"] = target_port
+            return target_port
+        if strict_target:
+            raise RuntimeError(err_t)
     p = _allocate_ipv6_ext_port(cfg, exclude_id=tunnel.get("id"), ip6=ip6)
     tunnel["ipv6_ext_port"] = p
     return p
@@ -649,6 +678,333 @@ def _resolve_tunnel_ipv6(tunnel):
         return ""
 
 
+def _find_ipv6_forward_rule(cfg, entry_domain):
+    """把应用端口映射规则的入口域名映射到现有已启用 IPv6 解析规则及其 IPv6 中转域名。
+    支持填写主域名(如 nas.bxwjn.cn)或 IPv6 中转域名(如 nasipv6.bxwjn.cn)。
+    返回 (tunnel, entry_host, error)。"""
+    zone = (cfg.get("cloudflare") or {}).get("zone_name") or ""
+    d = _norm_domain(entry_domain)
+    if not d:
+        return None, "", "请填写入口域名"
+    for t in cfg.get("tunnels") or []:
+        if not (t.get("enabled") and t.get("ipv6_source")):
+            continue
+        _v4, v6 = _relay_domains(t.get("domain"), zone)
+        if not v6:
+            continue
+        if d == _norm_domain(t.get("domain")) or d == _norm_domain(v6):
+            return t, v6, ""
+    return None, "", f"入口域名 {d} 没有对应的已启用 IPv6 解析规则（需先启用公网穿透规则的 IPv6 解析）"
+
+
+def _ipv6_forward_entry_info(cfg, f):
+    """解析 IPv6 固定转发规则的入口信息, 返回 (ok, error, entry_host, ip6)。"""
+    t, host, err = _find_ipv6_forward_rule(cfg, (f or {}).get("entry_domain"))
+    if err:
+        return False, err, "", ""
+    ip6 = _resolve_tunnel_ipv6(t)
+    if not ip6:
+        return False, f"IPv6 中转域名 {host} 解析不到公网 IPv6 地址", host, ""
+    return True, "", host, ip6
+
+
+def _valid_ipv6_forward_port(port):
+    try:
+        p = int(port)
+    except Exception:
+        return False
+    return 1 <= p <= 65535
+
+
+def _local_nginx_ipv6_reserved():
+    """读取项目1/2 等独立 nginx 配置, 收集其已占用的 IPv6 地址端口(含通配 [::])。
+    同时根据 UCI 的 ipv6_listen 条目 + 配置中的监听端口做兜底, 避免项目1/2 的
+    nginx 在重启窗口临时没写 IPv6 listen 时被漏判。返回 (specific, wildcard_ports)。"""
+    specific = set()
+    wildcard = set()
+    paths = (
+        "/etc/nginx/iptv-stream.conf",
+        "/etc/nginx/xiaobu-http.conf",
+        "/etc/nginx/xiaobu-stream.conf",
+        "/etc/nginx/xiaobu-rp.conf",
+    )
+    pat = re.compile(r"listen\s+\[([^\]]+)\]:(\d+)")
+    norm = lambda v: str(ipaddress.ip_address(str(v).strip().strip("[]"))).lower()
+    for p in paths:
+        try:
+            txt = Path(p).read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for m in pat.finditer(txt):
+            raw_ip = (m.group(1) or "").strip().lower()
+            try:
+                port = int(m.group(2))
+            except Exception:
+                continue
+            if not (1 <= port <= 65535):
+                continue
+            if raw_ip in ("::", "*", "0:0:0:0:0:0:0:0"):
+                wildcard.add(port)
+                continue
+            try:
+                ip = norm(raw_ip)
+            except Exception:
+                ip = raw_ip
+            specific.add((ip, port))
+
+    def _uci_get_text(key):
+        try:
+            r = subprocess.run(["uci", "get", key], capture_output=True, text=True, timeout=5)
+            return (r.stdout or "").strip() if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    try:
+        from . import ipv6_addr
+    except Exception:
+        ipv6_addr = None
+    if ipv6_addr is not None:
+        port_pat = re.compile(r"listen\s+(?:0\.0\.0\.0:|\[[^\]]+\]:)?(\d+)\s*;")
+        for conf_path, uci_key in (
+            ("/etc/nginx/iptv-stream.conf", "iptvserver.config.ipv6_listen"),
+            ("/etc/nginx/xiaobu-http.conf", "xiaobunet.config.ipv6_listen"),
+        ):
+            val = _uci_get_text(uci_key)
+            if not val or val in ("none", "all"):
+                continue
+            try:
+                addr = (ipv6_addr.resolve(val) or "").strip().strip("[]")
+            except Exception:
+                addr = ""
+            if not addr:
+                continue
+            try:
+                ip = norm(addr)
+                txt = Path(conf_path).read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            for m in port_pat.finditer(txt):
+                try:
+                    port = int(m.group(1))
+                except Exception:
+                    continue
+                if 1 <= port <= 65535:
+                    specific.add((ip, port))
+    return specific, wildcard
+
+
+def _local_nginx_ipv6_reserved_hit(ip6, port):
+    specific, wildcard = _local_nginx_ipv6_reserved()
+    if port in wildcard:
+        return True
+    try:
+        ip = str(ipaddress.ip_address(str(ip6).strip().strip("[]"))).lower()
+    except Exception:
+        ip = str(ip6 or "").strip().strip("[]").lower()
+    return (ip, int(port)) in specific
+
+
+def _ipv6_target_port_available(cfg, ip6, port, exclude_id=None):
+    """检查 IPv6 地址 ip6 的 port 能否作为公网穿透规则的 IPv6 外网端口。
+    返回 (ok, message)。"""
+    try:
+        p = int(port)
+    except Exception:
+        return False, "端口无效"
+    if not ip6:
+        return False, "IPv6 地址为空"
+    if not (1 <= p <= 65535):
+        return False, "端口需为 1-65535"
+    for t in cfg.get("tunnels") or []:
+        if exclude_id and t.get("id") == exclude_id:
+            continue
+        if not (t.get("enabled") and t.get("ipv6_source")):
+            continue
+        try:
+            tp = int(t.get("ipv6_ext_port") or 0)
+        except Exception:
+            tp = 0
+        if tp == p and _resolve_tunnel_ipv6(t) == ip6:
+            return False, f"端口 {ip6}:{p} 已被公网穿透规则「{t.get('remark') or t.get('domain')}」占用"
+    for f in cfg.get("ipv6_forwards") or []:
+        if not f.get("enabled"):
+            continue
+        try:
+            fp = int(f.get("entry_port") or 0)
+        except Exception:
+            fp = 0
+        if fp != p:
+            continue
+        _ok, _err, _host, fip6 = _ipv6_forward_entry_info(cfg, f)
+        if fip6 and fip6 == ip6:
+            return False, f"端口 {ip6}:{p} 已被应用端口映射规则占用"
+    if _local_nginx_ipv6_reserved_hit(ip6, p):
+        return False, f"IPv6 地址 {ip6} 的端口 {p} 已被本机 Nginx 服务占用"
+    if not _port_free_on_ipv6(ip6, p):
+        return False, f"IPv6 地址 {ip6} 的端口 {p} 已被本机其它服务占用"
+    return True, ""
+
+
+def _migrate_existing_ipv6_ports(cfg):
+    """把已有 IPv6 解析规则的 IPv6 外网端口改为固定端口:
+    优先直接使用内网 target_port; 该端口在同一 IPv6 地址上冲突时,
+    从 target_port+1 开始顺延找到第一个可用端口。
+    返回变更列表 [(remark, domain, old_port, new_port, reason)]。"""
+    tunnels = [
+        t for t in (cfg.get("tunnels") or [])
+        if t.get("ipv6_source") and t.get("id")
+    ]
+    old_ext = set()
+    entries = []
+    for t in tunnels:
+        ip6 = _resolve_tunnel_ipv6(t)
+        try:
+            oldp = int(t.get("ipv6_ext_port") or 0)
+        except Exception:
+            oldp = 0
+        try:
+            tp = int(t.get("target_port") or 0)
+        except Exception:
+            tp = 0
+        if ip6 and 1 <= oldp <= 65535:
+            old_ext.add((ip6, oldp))
+        entries.append({"t": t, "ip6": ip6, "tp": tp, "old": oldp})
+    used = {}
+    for f in cfg.get("ipv6_forwards") or []:
+        if not f.get("enabled"):
+            continue
+        try:
+            fp = int(f.get("entry_port") or 0)
+        except Exception:
+            fp = 0
+        if not (1 <= fp <= 65535):
+            continue
+        _ok, _err, _host, fip6 = _ipv6_forward_entry_info(cfg, f)
+        if fip6:
+            used.setdefault(fip6, set()).add(fp)
+
+    def _free(ip6, port):
+        if port in used.get(ip6, set()):
+            return False
+        if _local_nginx_ipv6_reserved_hit(ip6, port):
+            return False
+        if (ip6, port) in old_ext:
+            return True
+        return _port_free_on_ipv6(ip6, port)
+
+    changes = []
+    pending = []
+    # 第一遍: 无冲突的直接绑定内网端口
+    for e in entries:
+        t, ip6, tp, oldp = e["t"], e["ip6"], e["tp"], e["old"]
+        if not ip6 or not (1 <= tp <= 65535):
+            continue
+        if oldp == tp and (ip6, tp) in old_ext:
+            used.setdefault(ip6, set()).add(tp)
+            continue
+        if _free(ip6, tp):
+            used.setdefault(ip6, set()).add(tp)
+            e["new"] = tp
+            e["reason"] = "使用内网端口"
+            if oldp != tp:
+                changes.append(e)
+        else:
+            pending.append(e)
+    # 第二遍: 冲突的从内网端口 +1 开始顺延找空闲端口
+    for e in pending:
+        t, ip6, tp, oldp = e["t"], e["ip6"], e["tp"], e["old"]
+        p = tp + 1 if tp < 65535 else 1
+        chosen = 0
+        while p <= 65535:
+            if _free(ip6, p):
+                chosen = p
+                break
+            p += 1
+        if not chosen:
+            continue
+        used.setdefault(ip6, set()).add(chosen)
+        e["new"] = chosen
+        e["reason"] = "内网端口冲突顺延"
+        if oldp != chosen:
+            changes.append(e)
+    out = []
+    for e in changes:
+        t = e["t"]
+        try:
+            oldp = int(t.get("ipv6_ext_port") or 0)
+        except Exception:
+            oldp = 0
+        newp = int(e["new"])
+        t["ipv6_ext_port"] = newp
+        out.append((t.get("remark") or t.get("domain") or "", t.get("domain") or "", oldp, newp, e["reason"]))
+    return out
+
+
+def _validate_ipv6_forward(cfg, entry_domain, entry_port, target_host, target_port, fid=None):
+    """校验应用端口映射规则, 返回 (ok, message, fields)。"""
+    zone = (cfg.get("cloudflare") or {}).get("zone_name") or ""
+    ed = _norm_domain(entry_domain)
+    if not _valid_domain(ed):
+        return False, "请填写正确的入口域名（例如 nas.bxwjn.cn 或 nasipv6.bxwjn.cn）", None
+    if zone and not (ed == zone or ed.endswith("." + zone)):
+        return False, f"入口域名需为 {zone} 下的域名", None
+    try:
+        ep = int(entry_port)
+    except Exception:
+        ep = 0
+    if not _valid_ipv6_forward_port(ep):
+        return False, "入口端口需为 1-65535", None
+    th = (target_host or "").strip().strip("[]")
+    if not _valid_target_host(th):
+        return False, "内网目标地址格式无效", None
+    try:
+        tp = int(target_port)
+    except Exception:
+        tp = 0
+    if not (1 <= tp <= 65535):
+        return False, "内网目标端口需为 1-65535", None
+    ok, err, host, ip6 = _ipv6_forward_entry_info(cfg, {"entry_domain": ed})
+    if not ok:
+        return False, err, None
+    # 与现有打洞规则的 IPv6 外网端口冲突(同一 IPv6 地址上相同端口)
+    for t in cfg.get("tunnels") or []:
+        if not (t.get("enabled") and t.get("ipv6_source")):
+            continue
+        try:
+            p = int(t.get("ipv6_ext_port") or 0)
+        except Exception:
+            p = 0
+        if p == ep and _resolve_tunnel_ipv6(t) == ip6:
+            return False, f"端口 {ip6}:{ep} 已被公网穿透规则「{t.get('remark') or t.get('domain')}」占用", None
+    # 与其它 IPv6 固定转发规则冲突(同一 IPv6 地址上相同端口)
+    for x in cfg.get("ipv6_forwards") or []:
+        if fid and x.get("id") == fid:
+            continue
+        try:
+            xp = int(x.get("entry_port") or 0)
+        except Exception:
+            xp = 0
+        if xp != ep:
+            continue
+        _okx, _errx, _hostx, xip6 = _ipv6_forward_entry_info(cfg, x)
+        if xip6 and xip6 == ip6:
+            return False, f"端口 {ip6}:{ep} 已被固定转发规则「{x.get('remark') or x.get('entry_domain')}」占用", None
+    # 本机该 IPv6 地址端口占用检查(编辑同端口时跳过, 因为当前端口由本规则 nginx 监听)
+    existing = None
+    if fid:
+        existing = next((x for x in (cfg.get("ipv6_forwards") or []) if x.get("id") == fid), None)
+    same_rule_port = bool(existing and int(existing.get("entry_port") or 0) == ep)
+    if not same_rule_port and not _port_free_on_ipv6(ip6, ep):
+        return False, f"IPv6 地址 {ip6} 的端口 {ep} 已被本机其它服务占用", None
+    fields = {
+        "entry_domain": ed,
+        "entry_port": ep,
+        "target_host": th,
+        "target_port": tp,
+    }
+    return True, "", {**fields, "_entry_host": host, "_ipv6": ip6}
+
+
 def _required_cert_domains(cfg):
     """当前启用规则 HTTPS 所需的证书域名(去重)"""
     zone = (cfg.get("cloudflare") or {}).get("zone_name") or ""
@@ -662,6 +1018,13 @@ def _required_cert_domains(cfg):
             if d and d not in seen:
                 seen.add(d)
                 out.append(d)
+    for f in cfg.get("ipv6_forwards") or []:
+        if not f.get("enabled"):
+            continue
+        t, host, err = _find_ipv6_forward_rule(cfg, f.get("entry_domain"))
+        if not err and host and host not in seen:
+            seen.add(host)
+            out.append(host)
     return out
 
 
@@ -709,10 +1072,28 @@ def _stop_https_nginx():
         pass
 
 
-def _nginx_https_config(cfg, https_tunnels, ipv6_items):
+def _clear_https_proxy():
+    """停止 STUN nginx 代理并删除配置文件(备份覆盖前清空旧监听)。"""
+    global _https_last_sig, _https_last_msg
+    try:
+        _stop_https_nginx()
+    except Exception as e:
+        log.warning(f"停止 STUN nginx 失败: {e}")
+    try:
+        Path(NGINX_HTTPS_CONF).unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning(f"删除 STUN nginx 配置失败: {e}")
+    _https_last_sig = ""
+    _https_last_msg = ""
+
+
+def _nginx_https_config(cfg, https_tunnels, ipv6_items, forward_items=None):
     """七层代理:
     - IPv4 HTTPS: 127.0.0.1:<tls_port> 监听 + 各规则 ipv4中转域名证书 -> 内网目标
     - IPv6 解析: [IPv6解析地址]:<ipv6外网端口> 监听(HTTP/HTTPS) + ipv6中转域名证书 -> 内网目标
+    - 应用端口映射: [IPv6解析地址]:<固定端口> 监听 HTTPS, 同端口明文 HTTP 自动 301 跳 HTTPS -> 内网目标
     """
     lines = [
         "worker_processes auto;",
@@ -786,6 +1167,26 @@ def _nginx_https_config(cfg, https_tunnels, ipv6_items):
             ])
         lines.extend(_location(host, port))
         lines.append("    }")
+
+    for f, ip6, entry_host in (forward_items or []):
+        fport = int(f.get("entry_port") or 0)
+        host = str(f.get("target_host") or "").strip().strip("[]")
+        port = int(f.get("target_port") or 0)
+        if not fport or not host or not port or not ip6 or not entry_host:
+            continue
+        crt, key = _cert_paths_for_domain(entry_host)
+        lines.extend([
+            "    server {",
+            f"        listen [{ip6}]:{fport} ssl;",
+            f"        server_name {entry_host};",
+            f"        ssl_certificate {crt};",
+            f"        ssl_certificate_key {key};",
+            "        ssl_protocols TLSv1.2 TLSv1.3;",
+            # 明文 HTTP 访问 HTTPS 端口会触发 497, 自动 301 跳到同域名同端口 HTTPS
+            "        error_page 497 =301 https://$host:$server_port$request_uri;",
+        ])
+        lines.extend(_location(host, port))
+        lines.append("    }")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -801,11 +1202,26 @@ def _sync_https_proxy():
         changed_cfg = False
         https_tunnels = [t for t in (cur.get("tunnels") or []) if t.get("enabled") and t.get("https")]
         ipv6_tunnels = [t for t in (cur.get("tunnels") or []) if t.get("enabled") and t.get("ipv6_source")]
+        forward_items = []
+        forward_errors = []
+        for f in cur.get("ipv6_forwards") or []:
+            if not f.get("enabled"):
+                continue
+            ok_f, err_f, host_f, ip6_f = _ipv6_forward_entry_info(cur, f)
+            if not ok_f:
+                forward_errors.append(f"{f.get('entry_domain')}:{f.get('entry_port')} {err_f}")
+                continue
+            forward_items.append((f, ip6_f, host_f))
+        if forward_errors:
+            msg_f = "应用端口映射未生效: " + "；".join(forward_errors)
+            if msg_f != _https_last_msg:
+                _log(msg_f)
+                _https_last_msg = msg_f
         for t in https_tunnels:
             if not t.get("tls_port"):
                 t["tls_port"] = _allocate_tls_port(cur, exclude_id=t.get("id"))
                 changed_cfg = True
-        if not https_tunnels and not ipv6_tunnels:
+        if not https_tunnels and not ipv6_tunnels and not forward_items:
             _stop_https_nginx()
             try:
                 Path(NGINX_HTTPS_CONF).unlink()
@@ -825,10 +1241,9 @@ def _sync_https_proxy():
                     _https_last_msg = msg
                 return False, msg
             p = int(t.get("ipv6_ext_port") or 0)
-            if not (IPV6_EXT_PORT_MIN <= p <= IPV6_EXT_PORT_MAX):
+            if not (1 <= p <= 65535):
                 try:
-                    p = _allocate_ipv6_ext_port(cur, exclude_id=t.get("id"), ip6=ip6)
-                    t["ipv6_ext_port"] = p
+                    p = _ensure_tunnel_ipv6_port(t, cur, ip6)
                     changed_cfg = True
                 except Exception as e:
                     msg = f"IPv6 外网端口分配失败: {e}"
@@ -849,6 +1264,9 @@ def _sync_https_proxy():
                 _, v6relay = _tunnel_relay_domains(t, cur)
                 if v6relay:
                     needed.append(v6relay)
+        for _f, _ip6, entry_host in forward_items:
+            if entry_host:
+                needed.append(entry_host)
         needed = list(dict.fromkeys(needed))
         missing = []
         mtimes = []
@@ -874,7 +1292,7 @@ def _sync_https_proxy():
                 _log(msg)
                 _https_last_msg = msg
             return False, msg
-        content = _nginx_https_config(cur, https_tunnels, ipv6_items)
+        content = _nginx_https_config(cur, https_tunnels, ipv6_items, forward_items)
         conf_path = Path(NGINX_HTTPS_CONF)
         old = ""
         try:
@@ -949,6 +1367,8 @@ def _sync_https_proxy():
                 parts.append(f"IPv4 HTTPS {len(https_tunnels)} 条")
             if ipv6_items:
                 parts.append(f"IPv6 解析 {len(ipv6_items)} 条")
+            if forward_items:
+                parts.append(f"应用端口映射 {len(forward_items)} 条")
             _log("STUN 代理已就绪(" + "，".join(parts) + f"，证书域={','.join(needed) or '-'})")
         return True, ""
 
@@ -1074,10 +1494,30 @@ def _tcp_stun_probe(ip, port, timeout=3.5):
         return False
 
 
+def _udp_stun_probe(ip, port, timeout=1.0):
+    """实际发送 UDP STUN Binding 请求, 收到成功响应返回耗时(ms), 否则 None。
+    natmap 的 STUN 走 UDP, 不能只靠 TCP 端口探测判断可用性。"""
+    tid = os.urandom(12)
+    pkt = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tid
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    t0 = time.time()
+    try:
+        s.sendto(pkt, (str(ip), int(port)))
+        data, _ = s.recvfrom(1024)
+        if len(data) >= 20 and data[:2] == b"\x01\x01":
+            return (time.time() - t0) * 1000.0
+        return None
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
 def _choose_stun(cfg):
-    """解析并探测一个支持 TCP 的 STUN 服务器, 返回 (ip, port, host)"""
+    """解析并按顺序实际探测一个可用的 STUN 服务器(优先国内低延迟), 返回 (ip, port, host)"""
     st = cfg.get("settings") or {}
-    cands = [{"host": st.get("stun_host") or "stun.nextcloud.com",
+    cands = [{"host": st.get("stun_host") or "stun.chat.bilibili.com",
               "port": int(st.get("stun_port") or 3478)}]
     for x in st.get("stun_fallbacks") or []:
         if isinstance(x, dict) and x.get("host"):
@@ -1090,14 +1530,14 @@ def _choose_stun(cfg):
     for c in cands:
         ips = _resolve_a_dns(c["host"])
         for ip in ips[:2]:
-            if _tcp_stun_probe(ip, c["port"]):
+            if _udp_stun_probe(ip, c["port"]) is not None:
                 val = (ip, int(c["port"]), c["host"])
                 with _lock:
                     _stun_cache["key"] = key
                     _stun_cache["ts"] = time.time()
                     _stun_cache["value"] = val
                 return val
-        if ips:
+        if ips and last is None:
             last = (ips[0], int(c["port"]), c["host"])
     if last:
         return last
@@ -1249,6 +1689,10 @@ def _restart_stuck_tunnel_if_needed(tunnel, rt, now=None):
         _kill_pid(pid)
     except Exception:
         pass
+    # 打孔超时后重新探测 STUN, 避免一直复用可能已失效/丢包的缓存服务器
+    with _lock:
+        _stun_cache["key"] = ""
+        _stun_cache["ts"] = 0
     _rt_update(tunnel.get("id"), pid=0, status="重连中", started_at=0,
                next_start_at=int(now) + 3, last_error="打孔超时，自动重试")
     _save_state()
@@ -1285,7 +1729,15 @@ def _sync_v6_firewall(cfg, reload=True):
         if t.get("enabled") and t.get("ipv6_source"):
             try:
                 p = int(t.get("ipv6_ext_port") or 0)
-                if IPV6_EXT_PORT_MIN <= p <= IPV6_EXT_PORT_MAX:
+                if 1 <= p <= 65535:
+                    wanted.add(p)
+            except Exception:
+                pass
+    for f in cfg.get("ipv6_forwards") or []:
+        if f.get("enabled"):
+            try:
+                p = int(f.get("entry_port") or 0)
+                if 1 <= p <= 65535:
                     wanted.add(p)
             except Exception:
                 pass
@@ -2014,7 +2466,16 @@ def _apply_event(tunnel, args):
             + (f" (原 {old_ip}:{old_port})" if old_ip or old_port else "")
         )
     _save_state()
-    _update_cloudflare_for_tunnel(tunnel, _rt_get(tid), force=True)
+    # Cloudflare 同步耗时数秒到数十秒, 放后台线程执行, 避免阻塞下一轮监控/打孔队列
+    try:
+        threading.Thread(
+            target=_update_cloudflare_for_tunnel,
+            args=(dict(tunnel), dict(_rt_get(tid)), True),
+            daemon=True,
+            name=f"stun-sync-{tid}",
+        ).start()
+    except Exception:
+        _update_cloudflare_for_tunnel(tunnel, _rt_get(tid), force=True)
 
 
 # ==================================================================
@@ -2090,21 +2551,47 @@ def _cleanup_stale_runtime(cfg):
 
 def _monitor_tick():
     global _last_wan_check, _last_reconcile, _last_https_check, _last_health_check
+    if _importing:
+        return
     _ensure_dirs()
     _ensure_notify_script()
     cfg = _load_cfg()
     now = time.time()
     _cleanup_stale_runtime(cfg)
+    # 一次性迁移: 已有 IPv6 解析规则改用固定端口(内网端口优先, 冲突 +1 顺延)
+    if not (cfg.get("settings") or {}).get("ipv6_port_fixed_migrated"):
+        try:
+            changes = _migrate_existing_ipv6_ports(cfg)
+            cfg.setdefault("settings", {})["ipv6_port_fixed_migrated"] = True
+            cfg = _save_cfg(cfg) or cfg
+            for _name, _dom, oldp, newp, reason in changes:
+                _log(f"[{_name or _dom}] IPv6 外网端口迁移: {oldp} -> {newp}（{reason}）")
+            if changes:
+                try:
+                    _sync_v6_firewall(cfg, reload=True)
+                except Exception as e:
+                    log.warning(f"迁移后 IPv6 防火墙同步失败: {e}")
+                try:
+                    _sync_https_proxy()
+                except Exception as e:
+                    log.warning(f"迁移后 HTTPS 代理同步异常: {e}")
+                try:
+                    _reconcile_cloudflare()
+                except Exception as e:
+                    log.warning(f"迁移后 Cloudflare 对账失败: {e}")
+            _log(f"IPv6 端口迁移完成: 共调整 {len(changes)} 条规则")
+        except Exception as e:
+            log.warning(f"IPv6 端口迁移失败: {e}")
     # IPv6 解析实时更新 + HTTPS 本地 TLS 代理存活/证书更新守护(5s)
     if now - _last_https_check >= 5:
         _last_https_check = now
-        # 老规则迁移: 确保 IPv6 解析规则已有独立外网端口(55000-65535)
+        # 老规则迁移: 确保 IPv6 解析规则已有有效外网端口(已有有效端口保持不变)
         v6_port_changed = False
         for t in cfg.get("tunnels") or []:
             if t.get("enabled") and t.get("ipv6_source"):
                 try:
                     p = int(t.get("ipv6_ext_port") or 0)
-                    if not (IPV6_EXT_PORT_MIN <= p <= IPV6_EXT_PORT_MAX):
+                    if not (1 <= p <= 65535):
                         _ensure_tunnel_ipv6_port(t, cfg)
                         v6_port_changed = True
                 except Exception as e:
@@ -2220,14 +2707,38 @@ def _monitor_tick():
                 _update_cloudflare_for_tunnel(t, rt, force=True)
 
     # 4. 定时对账(60s): 检查 go A / KV 是否漂移
+    # 对账需要逐条请求 Cloudflare, 14 条规则可能耗时数十秒; 放到独立线程避免阻塞
+    # 监控主循环(打孔排队/事件处理/健康检查)。
     if now - _last_reconcile >= 60:
         _last_reconcile = now
+        _start_reconcile_async()
+        _overview_update(last_reconcile=int(now))
+        _save_state()
+
+
+_reconcile_run_lock = threading.Lock()
+_reconcile_running = False
+
+
+def _start_reconcile_async():
+    """后台线程执行 Cloudflare 定时对账, 防止阻塞 STUN 监控主循环。"""
+    global _reconcile_running
+    with _reconcile_run_lock:
+        if _reconcile_running:
+            return
+        _reconcile_running = True
+
+    def _run():
+        global _reconcile_running
         try:
             _reconcile_cloudflare()
         except Exception as e:
             log.warning(f"STUN 对账失败: {e}")
-        _overview_update(last_reconcile=int(now))
-        _save_state()
+        finally:
+            with _reconcile_run_lock:
+                _reconcile_running = False
+
+    threading.Thread(target=_run, daemon=True, name="xiaobu-stun-reconcile").start()
 
 
 def _reconcile_cloudflare():
@@ -2239,67 +2750,86 @@ def _reconcile_cloudflare():
     if not tunnels:
         return
     zone_name = (cfg.get("cloudflare") or {}).get("zone_name") or ""
+    now_ts = time.time()
     for t in tunnels:
-        rt = _rt_get(t.get("id"))
-        v4_relay, v6_relay = _relay_domains(t.get("domain"), zone_name)
-        public_ip = (rt.get("public_ip") or "").strip()
-        if public_ip and v4_relay:
-            try:
-                changed = cf.ensure_go_record(token, zone_id, public_ip, v4_relay)
-                if changed:
-                    _log(f"对账修正 {v4_relay} A 记录 -> {public_ip}")
-            except Exception as e:
-                log.warning(f"对账更新 {v4_relay} A 失败: {e}")
-        if t.get("ipv6_source"):
-            ip6 = _resolve_tunnel_ipv6(t)
-            if ip6 and v6_relay:
-                try:
-                    changed6 = cf.ensure_ipv6_record(token, zone_id, ip6, v6_relay)
-                    if changed6:
-                        _log(f"对账修正 {v6_relay} AAAA 记录 -> {ip6}")
-                    _rt_update(t.get("id"), ipv6=ip6, ipv6_error="", ipv6_synced_ip=ip6, ipv6_synced_domain=v6_relay)
-                    rt = _rt_get(t.get("id"))
-                except Exception as e:
-                    log.warning(f"对账 IPv6 AAAA 失败 {t.get('domain')}: {e}")
-            else:
-                _rt_update(t.get("id"), ipv6_error="IPv6 地址解析为空")
-                rt = _rt_get(t.get("id"))
-        if not (rt.get("public_port") and rt.get("public_ip")):
-            continue
-        expected = _kv_value_for(t, rt)
-        key = cf.tunnel_kv_key(t.get("domain"), _tunnel_entry_port(t))
+        # 最近 5 分钟刚成功同步过的规则跳过, 避免重复请求 Cloudflare 长时间占锁,
+        # 影响新映射的 Cloudflare 同步和打孔队列推进。
+        rt0 = _rt_get(t.get("id"))
         try:
-            raw = cf.kv_get(token, acct, ns_id, key)
-            actual = None
-            if raw:
+            last_sync0 = float(rt0.get("last_sync") or 0)
+        except Exception:
+            last_sync0 = 0
+        if last_sync0 and (now_ts - last_sync0) < 300:
+            continue
+        # 单条规则的对账操作持 _sync_lock, 与事件触发的 Cloudflare 同步互斥;
+        # 只锁单条, 避免后台对账长时间占用锁阻塞打孔事件同步。
+        with _sync_lock:
+            rt = _rt_get(t.get("id"))
+            try:
+                last_sync = float(rt.get("last_sync") or 0)
+            except Exception:
+                last_sync = 0
+            if last_sync and (now_ts - last_sync) < 300:
+                continue
+            v4_relay, v6_relay = _relay_domains(t.get("domain"), zone_name)
+            public_ip = (rt.get("public_ip") or "").strip()
+            if public_ip and v4_relay:
                 try:
-                    actual = json.loads(raw)
-                except Exception:
-                    actual = None
-            changed_kv = False
-            if not actual:
-                changed_kv = True
-            else:
-                if actual.get("active") is not True:
+                    changed = cf.ensure_go_record(token, zone_id, public_ip, v4_relay)
+                    if changed:
+                        _log(f"对账修正 {v4_relay} A 记录 -> {public_ip}")
+                except Exception as e:
+                    log.warning(f"对账更新 {v4_relay} A 失败: {e}")
+            if t.get("ipv6_source"):
+                ip6 = _resolve_tunnel_ipv6(t)
+                if ip6 and v6_relay:
+                    try:
+                        changed6 = cf.ensure_ipv6_record(token, zone_id, ip6, v6_relay)
+                        if changed6:
+                            _log(f"对账修正 {v6_relay} AAAA 记录 -> {ip6}")
+                        _rt_update(t.get("id"), ipv6=ip6, ipv6_error="", ipv6_synced_ip=ip6, ipv6_synced_domain=v6_relay)
+                        rt = _rt_get(t.get("id"))
+                    except Exception as e:
+                        log.warning(f"对账 IPv6 AAAA 失败 {t.get('domain')}: {e}")
+                else:
+                    _rt_update(t.get("id"), ipv6_error="IPv6 地址解析为空")
+                    rt = _rt_get(t.get("id"))
+            if not (rt.get("public_port") and rt.get("public_ip")):
+                continue
+            expected = _kv_value_for(t, rt)
+            key = cf.tunnel_kv_key(t.get("domain"), _tunnel_entry_port(t))
+            try:
+                raw = cf.kv_get(token, acct, ns_id, key)
+                actual = None
+                if raw:
+                    try:
+                        actual = json.loads(raw)
+                    except Exception:
+                        actual = None
+                changed_kv = False
+                if not actual:
                     changed_kv = True
-                for field in ("port", "scheme", "entry_port", "ipv4_host", "ipv6_host", "ipv6_port", "ipv6_scheme"):
-                    if actual.get(field) != expected.get(field):
+                else:
+                    if actual.get("active") is not True:
                         changed_kv = True
-                        break
-            if changed_kv:
-                _kv_put_for_tunnel(token, acct, ns_id, t, rt)
-                _log(f"[{t.get('remark') or t.get('domain')}] 对账修正 KV 配置 -> {expected.get('port')}")
-        except Exception as e:
-            log.warning(f"对账 KV 失败 {t.get('domain')}: {e}")
-        rt_now = _rt_get(t.get("id"))
-        if (
-            rt_now.get("pid") and _pid_alive(rt_now.get("pid"))
-            and rt_now.get("public_ip") and rt_now.get("public_port")
-            and not rt_now.get("last_error") and not rt_now.get("sync_error")
-            and rt_now.get("status") in ("打孔中", "配置中", "等待启动", "更新 Cloudflare")
-        ):
-            _rt_update(t.get("id"), status="运行中", last_error="", sync_error="")
-            _save_state()
+                    for field in ("port", "scheme", "entry_port", "ipv4_host", "ipv6_host", "ipv6_port", "ipv6_scheme"):
+                        if actual.get(field) != expected.get(field):
+                            changed_kv = True
+                            break
+                if changed_kv:
+                    _kv_put_for_tunnel(token, acct, ns_id, t, rt)
+                    _log(f"[{t.get('remark') or t.get('domain')}] 对账修正 KV 配置 -> {expected.get('port')}")
+            except Exception as e:
+                log.warning(f"对账 KV 失败 {t.get('domain')}: {e}")
+            rt_now = _rt_get(t.get("id"))
+            if (
+                rt_now.get("pid") and _pid_alive(rt_now.get("pid"))
+                and rt_now.get("public_ip") and rt_now.get("public_port")
+                and not rt_now.get("last_error") and not rt_now.get("sync_error")
+                and rt_now.get("status") in ("打孔中", "配置中", "等待启动", "更新 Cloudflare")
+            ):
+                _rt_update(t.get("id"), status="运行中", last_error="", sync_error="")
+                _save_state()
 
 
 def _monitor_loop():
@@ -2346,6 +2876,18 @@ class TunnelIn(BaseModel):
     ipv6_index: int = -1
     ipv6_item_id: str = ""
     ipv6: str = ""
+    # IPv6 外网固定端口(0=未指定, 新增规则时默认使用内网端口; 指定后地址变化端口保持不变)
+    ipv6_ext_port: int = 0
+
+
+class Ipv6ForwardIn(BaseModel):
+    """应用端口映射规则: 入口域名:端口 -> 内网地址:端口"""
+    remark: str = ""
+    entry_domain: str = ""
+    entry_port: int = 0
+    target_host: str = ""
+    target_port: int = 0
+    enabled: bool = True
 
 
 def _norm_domain(v):
@@ -2637,6 +3179,73 @@ def _delete_tunnel_cleanup_async(tunnel, entry_port):
         log.warning(f"[{name}] 删除打洞规则后台清理异常: {e}")
 
 
+def _cleanup_replaced_tunnels_async(old_cfg, old_tunnels):
+    """备份覆盖后, 后台清理旧规则中已不在新配置里的 Cloudflare 入口资源。
+    同域名仍在备份里时保留 Worker 路由/入口 DNS, 仅清理旧入口端口的 KV;
+    清理失败只记日志, 不影响备份恢复。"""
+    if not old_tunnels or not isinstance(old_cfg, dict):
+        return
+    old_cfg_copy = copy.deepcopy(old_cfg)
+    old_tunnels_copy = copy.deepcopy([t for t in old_tunnels if isinstance(t, dict)])
+
+    def _run():
+        if not _cf_ready(old_cfg_copy):
+            return
+        token, zone_id, acct, ns_id, _go = _cf_ctx(old_cfg_copy)
+        old_zone = ((old_cfg_copy.get("cloudflare") or {}).get("zone_name") or "").strip().lower()
+        seen = set()
+        for t in old_tunnels_copy:
+            domain = _norm_domain(t.get("domain"))
+            if not domain:
+                continue
+            old_ep = _tunnel_entry_port(t)
+            if (domain, old_ep) in seen:
+                continue
+            seen.add((domain, old_ep))
+            try:
+                cur_cfg = _load_cfg()
+                still_domain = [
+                    x for x in (cur_cfg.get("tunnels") or [])
+                    if isinstance(x, dict) and _norm_domain(x.get("domain")) == domain
+                ]
+                same_ep = any(_tunnel_entry_port(x) == old_ep for x in still_domain)
+                with _sync_lock:
+                    if not same_ep:
+                        try:
+                            cf.kv_delete(token, acct, ns_id, cf.tunnel_kv_key(domain, old_ep))
+                        except Exception as e:
+                            log.warning(f"清理旧规则 KV 失败 {domain}:{old_ep}: {e}")
+                    if not still_domain:
+                        try:
+                            cf.delete_worker_route(token, zone_id, domain)
+                            cf.delete_entry_dns(token, zone_id, domain)
+                            cf.kv_delete(token, acct, ns_id, cf.tunnel_kv_key(domain))
+                        except Exception as e:
+                            log.warning(f"清理旧规则 Cloudflare 入口失败 {domain}: {e}")
+                        cur_zone = ((cur_cfg.get("cloudflare") or {}).get("zone_name") or "").strip().lower()
+                        if not old_zone or old_zone == cur_zone:
+                            try:
+                                _cleanup_relay_dns_for_rule(token, zone_id, cur_cfg, domain)
+                            except Exception as e:
+                                log.warning(f"清理旧规则中转域名失败 {domain}: {e}")
+                if not still_domain:
+                    cur_zone = ((cur_cfg.get("cloudflare") or {}).get("zone_name") or "").strip().lower()
+                    if not old_zone or old_zone == cur_zone:
+                        try:
+                            _cleanup_stun_certs_for_rule(cur_cfg, domain)
+                        except Exception as e:
+                            log.warning(f"清理旧规则证书失败 {domain}: {e}")
+            except Exception as e:
+                log.warning(f"清理已替换旧规则失败 {domain}: {e}")
+
+    try:
+        threading.Thread(
+            target=_run, daemon=True, name="stun-replaced-cleanup"
+        ).start()
+    except Exception as e:
+        log.warning(f"启动旧规则清理线程失败: {e}")
+
+
 def _ensure_stun_certs(token, zone_name):
     """按规则自动在项目2证书模块注册各中转域名证书:
     - <前缀>ipv4.<主域> : IPv4 HTTPS 中转证书
@@ -2667,6 +3276,13 @@ def _ensure_stun_certs_locked(token, zone_name):
             if d and d not in seen:
                 seen.add(d)
                 targets.append((d, f"Stun用https({d})"))
+    for f in (cfg.get("ipv6_forwards") or []):
+        if not f.get("enabled"):
+            continue
+        _ft, host, err = _find_ipv6_forward_rule(cfg, f.get("entry_domain"))
+        if not err and host and host not in seen:
+            seen.add(host)
+            targets.append((host, f"Stun用https({host})"))
     if not targets:
         return []
     certs = cert_mod._load_certs()
@@ -2866,6 +3482,59 @@ def _public_tunnel(t, cfg):
     }
 
 
+def _public_ipv6_forward(f, cfg):
+    """应用端口映射规则展示数据(含实时解析/监听状态)"""
+    enabled = bool(f.get("enabled"))
+    ok, err, host, ip6 = _ipv6_forward_entry_info(cfg, f)
+    port = int(f.get("entry_port") or 0)
+    status = "已停用"
+    health_ok = None
+    health_error = ""
+    if enabled:
+        if not ok:
+            status = "异常"
+            health_ok = False
+            health_error = err
+        elif _is_local_listen(port, ipv6=True):
+            status = "运行中"
+            health_ok = True
+        else:
+            status = "异常"
+            health_ok = False
+            health_error = f"IPv6 端口 {port} 未监听"
+    return {
+        "id": f.get("id"),
+        "remark": f.get("remark") or "",
+        "entry_domain": f.get("entry_domain") or "",
+        "entry_host": host or "",
+        "entry_port": port,
+        "target_host": f.get("target_host") or "",
+        "target_port": int(f.get("target_port") or 0),
+        "ipv6": ip6 or "",
+        "enabled": enabled,
+        "status": status,
+        "health_ok": health_ok,
+        "health_error": health_error,
+        "http_url": f"http://{host}:{port}/" if host and port else "",
+        "https_url": f"https://{host}:{port}/" if host and port else "",
+        "created_at": f.get("created_at") or 0,
+    }
+
+
+def _apply_ipv6_forward_changes():
+    """固定转发规则变更后同步防火墙与 stun nginx, 返回 (ok, err)"""
+    cfg = _load_cfg()
+    try:
+        _sync_v6_firewall(cfg, reload=True)
+    except Exception as e:
+        log.warning(f"IPv6 固转防火墙同步失败: {e}")
+    try:
+        return _sync_https_proxy()
+    except Exception as e:
+        log.warning(f"IPv6 固转 HTTPS 代理同步异常: {e}")
+        return False, str(e)
+
+
 _cf_records_cache = {"go": None, "v6": None, "ts": 0.0}
 _cf_records_cache_lock = threading.Lock()
 
@@ -2883,12 +3552,14 @@ def stun_status():
         ov = dict(_overview)
     ov["monitor"] = "运行中" if _monitor_started else ov.get("monitor") or "未启动"
     tunnels = [_public_tunnel(t, cfg) for t in (cfg.get("tunnels") or [])]
+    forwards = [_public_ipv6_forward(f, cfg) for f in (cfg.get("ipv6_forwards") or [])]
     return {
         "success": True,
         "data": {
             "cloudflare": cf_pub,
             "overview": ov,
             "tunnels": tunnels,
+            "ipv6_forwards": forwards,
             "natmap_bin": _stun_bin(),
         },
     }
@@ -3092,10 +3763,19 @@ def stun_add_tunnel(body: TunnelIn):
     }
     tunnel.update(v6_fields)
     if tunnel.get("ipv6_source"):
-        try:
-            _ensure_tunnel_ipv6_port(tunnel, cfg, _ip6)
-        except Exception as e:
-            return {"success": False, "message": f"IPv6 外网端口分配失败: {e}"}
+        req_v6_port = int(getattr(body, "ipv6_ext_port", 0) or 0)
+        if req_v6_port:
+            if not (1 <= req_v6_port <= 65535):
+                return {"success": False, "message": "IPv6 外网端口需为 1-65535"}
+            ok_p, msg_p = _ipv6_target_port_available(cfg, _ip6, req_v6_port, exclude_id=None)
+            if not ok_p:
+                return {"success": False, "message": f"IPv6 外网端口 {req_v6_port} 不可用：{msg_p}，请更换端口"}
+            tunnel["ipv6_ext_port"] = req_v6_port
+        else:
+            try:
+                _ensure_tunnel_ipv6_port(tunnel, cfg, _ip6, strict_target=True)
+            except Exception as e:
+                return {"success": False, "message": f"IPv6 外网端口无法绑定内网端口 {tunnel.get('target_port')}: {e}，请更换端口"}
     cfg["tunnels"].append(tunnel)
     _save_cfg(cfg)
     _rt_update(
@@ -3180,6 +3860,30 @@ def stun_update_tunnel(tid: str, body: TunnelIn):
             or not tunnel.get("enabled")
         )
     )
+    new_v6_port = None
+    if v6_fields.get("ipv6_source"):
+        ip6_new = _ip6 or _resolve_tunnel_ipv6({**tunnel, **v6_fields})
+        old_src = (tunnel.get("ipv6_source") or "").strip()
+        old_p = int(tunnel.get("ipv6_ext_port") or 0)
+        old_ip6 = _resolve_tunnel_ipv6(tunnel) if old_src else ""
+        req_v6_port = int(getattr(body, "ipv6_ext_port", 0) or 0)
+        if req_v6_port:
+            if not (1 <= req_v6_port <= 65535):
+                return {"success": False, "message": "IPv6 外网端口需为 1-65535"}
+            chosen_v6_port = req_v6_port
+        elif old_src and 1 <= old_p <= 65535:
+            chosen_v6_port = old_p
+        else:
+            chosen_v6_port = target_port
+        same_binding = bool(
+            old_src and old_p == chosen_v6_port
+            and (not old_ip6 or not ip6_new or old_ip6 == ip6_new)
+        )
+        if not same_binding and ip6_new:
+            ok_b, msg_b = _ipv6_target_port_available(cfg, ip6_new, chosen_v6_port, exclude_id=tid)
+            if not ok_b:
+                return {"success": False, "message": f"IPv6 外网端口 {chosen_v6_port} 不可用：{msg_b}，请更换端口"}
+        new_v6_port = chosen_v6_port
     old_snapshot = {
         "domain": old_domain,
         "https": bool(tunnel.get("https")),
@@ -3201,13 +3905,8 @@ def stun_update_tunnel(tid: str, body: TunnelIn):
         "enabled": enabled,
     })
     tunnel.update(v6_fields)
-    if tunnel.get("ipv6_source"):
-        try:
-            p = int(tunnel.get("ipv6_ext_port") or 0)
-            if not (IPV6_EXT_PORT_MIN <= p <= IPV6_EXT_PORT_MAX):
-                _ensure_tunnel_ipv6_port(tunnel, cfg, _ip6 or _resolve_tunnel_ipv6(tunnel))
-        except Exception as e:
-            return {"success": False, "message": f"IPv6 外网端口分配失败: {e}"}
+    if new_v6_port is not None:
+        tunnel["ipv6_ext_port"] = new_v6_port
     if not body.https:
         tunnel.pop("tls_port", None)
     cfg = _save_cfg(cfg) or cfg
@@ -3303,6 +4002,98 @@ def stun_delete_tunnel(tid: str):
         name=f"stun-delete-{tid}",
     ).start()
     return {"success": True, "message": "已删除"}
+
+
+@router.get("/ipv6-forwards")
+def stun_list_ipv6_forwards():
+    cfg = _load_cfg()
+    return {"success": True, "data": [_public_ipv6_forward(f, cfg) for f in (cfg.get("ipv6_forwards") or [])]}
+
+
+@router.post("/ipv6-forwards")
+def stun_add_ipv6_forward(body: Ipv6ForwardIn):
+    cfg = _load_cfg()
+    ok, msg, fields = _validate_ipv6_forward(
+        cfg, body.entry_domain, body.entry_port, body.target_host, body.target_port, None
+    )
+    if not ok:
+        return {"success": False, "message": msg}
+    fid = "f" + uuid.uuid4().hex[:12]
+    fwd = {
+        "id": fid,
+        "remark": (body.remark or "").strip(),
+        "enabled": bool(body.enabled),
+        "created_at": int(time.time()),
+    }
+    fwd.update({k: fields[k] for k in ("entry_domain", "entry_port", "target_host", "target_port")})
+    cfg.setdefault("ipv6_forwards", []).append(fwd)
+    _save_cfg(cfg)
+    applied, apply_err = _apply_ipv6_forward_changes()
+    _log(
+        f"[{fwd.get('remark') or fwd['entry_domain']}] 添加应用端口映射: "
+        f"{fwd['entry_domain']}:{fwd['entry_port']} -> {fwd['target_host']}:{fwd['target_port']}"
+    )
+    msg_out = "已添加并生效" if applied else f"已添加，但暂未生效: {apply_err}"
+    return {"success": True, "message": msg_out, "data": _public_ipv6_forward(fwd, _load_cfg())}
+
+
+@router.put("/ipv6-forwards/{fid}")
+def stun_update_ipv6_forward(fid: str, body: Ipv6ForwardIn):
+    cfg = _load_cfg()
+    fwd = next((f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") == fid), None)
+    if not fwd:
+        return {"success": False, "message": "规则不存在"}
+    ok, msg, fields = _validate_ipv6_forward(
+        cfg, body.entry_domain, body.entry_port, body.target_host, body.target_port, fid
+    )
+    if not ok:
+        return {"success": False, "message": msg}
+    fwd.update(remark=(body.remark or "").strip(), enabled=bool(body.enabled))
+    fwd.update({k: fields[k] for k in ("entry_domain", "entry_port", "target_host", "target_port")})
+    _save_cfg(cfg)
+    applied, apply_err = _apply_ipv6_forward_changes()
+    _log(
+        f"[{fwd.get('remark') or fwd['entry_domain']}] 编辑应用端口映射: "
+        f"{fwd['entry_domain']}:{fwd['entry_port']} -> {fwd['target_host']}:{fwd['target_port']}"
+    )
+    msg_out = "已保存并生效" if applied else f"已保存，但暂未生效: {apply_err}"
+    return {"success": True, "message": msg_out, "data": _public_ipv6_forward(fwd, _load_cfg())}
+
+
+@router.post("/ipv6-forwards/{fid}/toggle")
+def stun_toggle_ipv6_forward(fid: str):
+    cfg = _load_cfg()
+    fwd = next((f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") == fid), None)
+    if not fwd:
+        return {"success": False, "message": "规则不存在"}
+    new_enabled = not bool(fwd.get("enabled"))
+    if new_enabled:
+        ok, msg, _fields = _validate_ipv6_forward(
+            cfg, fwd.get("entry_domain"), fwd.get("entry_port"),
+            fwd.get("target_host"), fwd.get("target_port"), fid,
+        )
+        if not ok:
+            return {"success": False, "message": msg}
+    fwd["enabled"] = new_enabled
+    _save_cfg(cfg)
+    applied, apply_err = _apply_ipv6_forward_changes()
+    _log(f"[{fwd.get('remark') or fwd.get('entry_domain')}] {'启用' if new_enabled else '停用'} 应用端口映射")
+    msg_out = ("已启用" if new_enabled else "已停用") if applied else f"已保存，但暂未生效: {apply_err}"
+    return {"success": True, "message": msg_out, "data": _public_ipv6_forward(fwd, _load_cfg())}
+
+
+@router.delete("/ipv6-forwards/{fid}")
+def stun_delete_ipv6_forward(fid: str):
+    cfg = _load_cfg()
+    fwd = next((f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") == fid), None)
+    if not fwd:
+        return {"success": False, "message": "规则不存在"}
+    cfg["ipv6_forwards"] = [f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") != fid]
+    _save_cfg(cfg)
+    applied, apply_err = _apply_ipv6_forward_changes()
+    _log(f"[{fwd.get('remark') or fwd.get('entry_domain')}] 删除应用端口映射")
+    msg_out = "已删除" if applied else f"已删除，但清理暂未完成: {apply_err}"
+    return {"success": True, "message": msg_out}
 
 
 # ==================================================================

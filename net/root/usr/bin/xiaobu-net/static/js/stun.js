@@ -1,9 +1,11 @@
 /* 小布的网络设置 - STUN打洞前端(独立文件, 不影响其他功能) */
 'use strict';
 
-var stunState = { cf: null, overview: null, tunnels: [] };
+var stunState = { cf: null, overview: null, tunnels: [], ipv6_forwards: [] };
 var stunCfEditing = false;
 var stunEditId = null;
+var stunFwdEditId = null;
+var stunIpv6PortManual = false;
 var stunPollTimer = null;
 var stunBusy = false;
 var stunCfrBusy = false;
@@ -144,10 +146,12 @@ async function refreshStun(showOkToast) {
       if (!stunState.cf.ipv6_record && prevCf.ipv6_record) stunState.cf.ipv6_record = prevCf.ipv6_record;
       stunState.overview = d.data.overview || {};
       stunState.tunnels = d.data.tunnels || [];
+      stunState.ipv6_forwards = d.data.ipv6_forwards || [];
       renderStunCf();
       renderStunOverview();
       renderStunNat();
       renderStunTunnels();
+      renderStunForwards();
       stunRefreshCfRecords();
       if (showOkToast) showToast('✅ STUN打洞 刷新成功', 'success');
     } else if (showOkToast) {
@@ -498,6 +502,16 @@ function openStunTutorial() {
   }
 }
 
+function openStunFwdGuide() {
+  var url = '/static/stun-app-guide.html';
+  var w = window.open(url, '_blank');
+  if (w) {
+    try { w.opener = null; } catch (e) {}
+  } else {
+    window.location.href = url;
+  }
+}
+
 function copyStunUrl(url){
   if (!url) return;
   if (typeof copyToClipboard === 'function') {
@@ -674,6 +688,17 @@ function stunGetEditIpv6Val(t) {
   return '';
 }
 
+function stunSyncIpv6PortDefault() {
+  var sel = $('stunIpv6Source');
+  var inp = $('stunIpv6Port');
+  var tp = $('stunTargetPort');
+  if (!sel || !inp || !tp) return;
+  if (!sel.value) return;
+  if (stunIpv6PortManual && inp.value) return;
+  var p = parseInt(tp.value || '0', 10);
+  if (p >= 1 && p <= 65535) inp.value = p;
+}
+
 async function stunInitIpv6Select(selected) {
   var sel = $('stunIpv6Source');
   if (!sel) return;
@@ -705,6 +730,7 @@ async function stunInitIpv6Select(selected) {
   }
   if (!found) sel.value = '';
   stunRenderIpv6Menu();
+  stunSyncIpv6PortDefault();
 }
 
 function stunRenderIpv6Menu() {
@@ -792,6 +818,7 @@ function stunPickIpv6(el) {
     var op = sel.options[sel.selectedIndex];
     label.textContent = op ? op.textContent : '';
   }
+  stunSyncIpv6PortDefault();
 }
 
 function stunOpenModal(t) {
@@ -806,6 +833,8 @@ function stunOpenModal(t) {
   var selectedEntryPort = isEdit ? parseInt(t.entry_port || 0, 10) : 0;
   if (!selectedEntryPort) selectedEntryPort = https ? 443 : 80;
   var selectedV6 = stunGetEditIpv6Val(t);
+  var v6Port = isEdit ? (t.ipv6_ext_port || '') : '';
+  stunIpv6PortManual = !!v6Port;
   var previewDomain = prefix ? (prefix + '.' + zone) : zone;
   _noClickClose = true;
   var mb = $('modalBox');
@@ -828,16 +857,20 @@ function stunOpenModal(t) {
     '<div class="form-row" style="' + rowStyle + '"><label class="form-label" style="' + lblStyle + '">内网地址</label><div style="display:flex;align-items:center;gap:6px">' +
       '<input type="text" id="stunTargetHost" value="' + esc(host) + '" placeholder="例如 192.168.1.2" style="flex:1">' +
       '<span style="font-size:14px;color:#555">:</span>' +
-      '<input type="number" id="stunTargetPort" value="' + esc(port) + '" min="1" max="65535" placeholder="例如 1231" style="width:96px;flex:0 0 96px">' +
+      '<input type="number" id="stunTargetPort" value="' + esc(port) + '" min="1" max="65535" placeholder="例如 1231" style="width:96px;flex:0 0 96px" oninput="stunSyncIpv6PortDefault()">' +
     '</div></div>' +
     '<div class="form-row" style="' + rowStyle + '"><label class="form-label" style="' + lblStyle + '">IPv6 解析</label><div style="min-width:0">' +
       '<select id="stunIpv6Source" style="display:none"><option value="">加载中...</option></select>' +
-      '<button type="button" id="stunIpv6Btn" onclick="stunToggleIpv6Menu()" style="width:100%;display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border:1px solid var(--border);border-radius:6px;font-size:13px;background:#fff;color:var(--text);cursor:pointer;text-align:left">' +
-        '<span id="stunIpv6Label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">加载中...</span>' +
-        '<span style="color:#888;margin-left:8px;flex:0 0 auto">▾</span>' +
-      '</button>' +
+      '<div style="display:flex;align-items:center;gap:6px">' +
+        '<button type="button" id="stunIpv6Btn" onclick="stunToggleIpv6Menu()" style="flex:1;min-width:0;display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border:1px solid var(--border);border-radius:6px;font-size:13px;background:#fff;color:var(--text);cursor:pointer;text-align:left">' +
+          '<span id="stunIpv6Label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">加载中...</span>' +
+          '<span style="color:#888;margin-left:8px;flex:0 0 auto">▾</span>' +
+        '</button>' +
+        '<span style="font-size:14px;color:#555">:</span>' +
+        '<input type="number" id="stunIpv6Port" value="' + esc(v6Port) + '" min="1" max="65535" placeholder="端口" title="IPv6 外网固定端口" style="width:110px;flex:0 0 110px" oninput="stunIpv6PortManual=true">' +
+      '</div>' +
       '<div id="stunIpv6Menu" style="display:none;z-index:3000;border:1px solid #d9d9d9;border-radius:6px;background:#fff;box-shadow:0 4px 12px rgba(0,0,0,.15);overflow-y:auto"></div>' +
-      '<div style="font-size:12px;color:#888;line-height:1.6;margin-top:4px">可选：为域名添加IPV6解析，由客户端判断使用IPV4/6</div>' +
+      '<div style="font-size:12px;color:#888;line-height:1.6;margin-top:4px">可选：为域名添加IPV6解析，由客户端判断使用IPV4/6；IPv6 外网端口固定使用（默认同内网端口，可修改），地址变化端口不变；端口冲突时会提示更换</div>' +
     '</div></div>' +
     '<div class="modal-actions">' +
       '<button class="btn" onclick="stunCloseModal()">取消</button>' +
@@ -882,7 +915,8 @@ function _stunCollectForm() {
     ipv6_iface: v6.ipv6_iface,
     ipv6_index: v6.ipv6_index,
     ipv6_item_id: v6.ipv6_item_id,
-    ipv6: v6.ipv6
+    ipv6: v6.ipv6,
+    ipv6_ext_port: v6.ipv6_source ? (parseInt(($('stunIpv6Port') && $('stunIpv6Port').value) || '0', 10) || 0) : 0
   };
 }
 
@@ -902,6 +936,9 @@ async function saveStun() {
   if (!body.domain) { showToast('请填写外网访问域名前缀', 'warning'); return; }
   if (!body.target_host) { showToast('请填写内网地址', 'warning'); return; }
   if (!(body.target_port >= 1 && body.target_port <= 65535)) { showToast('内网端口需为 1-65535', 'warning'); return; }
+  if (body.ipv6_source && !(body.ipv6_ext_port >= 1 && body.ipv6_ext_port <= 65535)) {
+    showToast('请填写 IPv6 外网端口（1-65535）', 'warning'); return;
+  }
   var btn = $('stunSaveBtn');
   if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
   try {
@@ -966,6 +1003,187 @@ async function deleteStun(id) {
   if (d && d.success) {
     stunState.tunnels = (stunState.tunnels || []).filter(function (x) { return String(x.id) !== String(id); });
     renderStunTunnels();
+    refreshStun(false);
+    stunLoadLogs(false);
+  }
+}
+
+/* ===== 应用端口映射 ===== */
+function stunFwdTunnelOptions() {
+  var list = (stunState.tunnels || []).filter(function (t) { return t.enabled && t.ipv6_source; });
+  var out = [], seen = {};
+  list.forEach(function (t) {
+    var d = String(t.domain || '').trim().toLowerCase();
+    if (!d || seen[d]) return;
+    seen[d] = true;
+    out.push({
+      domain: t.domain,
+      label: (t.remark ? (t.remark + ': ') : '') + t.domain,
+      relay: t.ipv6_relay || ''
+    });
+  });
+  return out;
+}
+
+function stunFwdUpdateHint() {
+  var sel = $('stunFwdEntryDomain');
+  var el = $('stunFwdEntryHint');
+  if (!sel || !el) return;
+  var op = sel.options[sel.selectedIndex];
+  var relay = op ? (op.getAttribute('data-relay') || '') : '';
+  el.textContent = relay ? ('实际监听域名：' + relay + '（仅 IPv6 访问生效）') : '仅 IPv6 访问生效';
+}
+
+function renderStunForwards() {
+  var body = $('stunFwdBody');
+  if (!body) return;
+  var list = (stunState.ipv6_forwards || []).slice();
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#888;height:72px;vertical-align:middle">暂无应用端口映射，点击「应用端口映射」添加</td></tr>';
+    return;
+  }
+  var html = '';
+  list.forEach(function (f) {
+    var id = esc(f.id);
+    var host = f.entry_host || f.entry_domain || '-';
+    var port = f.entry_port || '-';
+    var entry = host + ':' + port;
+    var healthBad = (f.status !== '已停用' && f.health_ok === false);
+    var statusHtml = stunBadge(f.status);
+    var sub = [];
+    if (f.ipv6) sub.push('IPv6 ' + esc(f.ipv6));
+    if (healthBad && f.health_error) sub.push('<span style="color:#cf1322">⚠ ' + esc(f.health_error) + '</span>');
+    var statusCell = statusHtml + (sub.length ? '<br><div style="display:inline-block;text-align:left;font-size:11px;color:#888;margin-top:3px;line-height:1.5">' + sub.join('<br>') + '</div>' : '');
+    var url = f.https_url || ((host && port) ? ('https://' + host + ':' + port + '/') : '');
+    html += '<tr>' +
+      '<td>' + esc(f.remark || '-') + '</td>' +
+      '<td><span data-url="' + esc(url) + '" onclick="copyStunUrl(this.dataset.url)" title="点击复制" style="color:#1677ff;cursor:pointer">' + esc(entry) + '</span></td>' +
+      '<td>' + esc(f.target_host) + ':' + esc(f.target_port) + '</td>' +
+      '<td>HTTPS</td>' +
+      '<td>' + statusCell + '</td>' +
+      '<td>' +
+        '<span style="display:inline-flex;gap:4px;align-items:center;white-space:nowrap">' +
+        '<button class="btn btn-sm" onclick="editStunFwd(\'' + id + '\')">编辑</button>' +
+        '<button class="btn btn-sm" onclick="toggleStunFwd(\'' + id + '\')">' + (f.enabled ? '停用' : '启用') + '</button>' +
+        '<button class="btn btn-sm" onclick="deleteStunFwd(\'' + id + '\')" style="color:#cf1322">删除</button>' +
+        '</span>' +
+      '</td>' +
+    '</tr>';
+  });
+  body.innerHTML = html;
+}
+
+function openAddStunFwd() {
+  stunFwdEditId = null;
+  stunOpenFwdModal(null);
+}
+
+function editStunFwd(id) {
+  var f = (stunState.ipv6_forwards || []).find(function (x) { return String(x.id) === String(id); });
+  if (!f) return;
+  stunFwdEditId = f.id;
+  stunOpenFwdModal(f);
+}
+
+function stunOpenFwdModal(f) {
+  var isEdit = !!f;
+  var remark = isEdit ? (f.remark || '') : '';
+  var entryDomain = isEdit ? (f.entry_domain || '') : '';
+  var entryPort = isEdit ? (f.entry_port || '') : '';
+  var targetHost = isEdit ? (f.target_host || '') : '';
+  var targetPort = isEdit ? (f.target_port || '') : '';
+  var opts = stunFwdTunnelOptions();
+  var optHtml = '<option value="">请选择公网穿透规则</option>';
+  var found = false;
+  opts.forEach(function (o) {
+    var on = (o.domain === entryDomain);
+    if (on) found = true;
+    optHtml += '<option value="' + esc(o.domain) + '" data-relay="' + esc(o.relay) + '"' + (on ? ' selected' : '') + '>' + esc(o.label) + '</option>';
+  });
+  if (isEdit && entryDomain && !found) {
+    optHtml += '<option value="' + esc(entryDomain) + '" data-relay="' + esc(f.entry_host || '') + '" selected>' + esc(entryDomain) + '</option>';
+  }
+  _noClickClose = true;
+  var mb = $('modalBox');
+  if (mb) mb.style.width = '640px';
+  var rowStyle = 'grid-template-columns:96px 1fr;align-items:start;margin-bottom:10px';
+  var lblStyle = 'padding-top:7px;margin-bottom:0';
+  $('modalBox').innerHTML =
+    '<h4>' + (isEdit ? '编辑应用端口映射' : '添加应用端口映射') + '</h4>' +
+    '<div class="form-row" style="' + rowStyle + '"><label class="form-label" style="' + lblStyle + '">备注</label><input type="text" id="stunFwdRemark" value="' + esc(remark) + '" placeholder="可选，例如 小布网盘"></div>' +
+    '<div class="form-row" style="' + rowStyle + '"><label class="form-label" style="' + lblStyle + '">外网域名</label><div style="min-width:0">' +
+      '<div style="display:flex;align-items:center;gap:6px">' +
+        '<select id="stunFwdEntryDomain" onchange="stunFwdUpdateHint()" style="flex:1;min-width:0">' + optHtml + '</select>' +
+        '<span style="font-size:14px;color:#555">:</span>' +
+        '<input type="number" id="stunFwdEntryPort" value="' + esc(entryPort) + '" min="1" max="65535" placeholder="固定端口" style="width:110px;flex:0 0 110px">' +
+      '</div>' +
+      '<div id="stunFwdEntryHint" style="font-size:12px;color:#888;line-height:1.6;margin-top:4px">仅 IPv6 访问生效</div>' +
+    '</div></div>' +
+    '<div class="form-row" style="' + rowStyle + '"><label class="form-label" style="' + lblStyle + '">内网地址</label><div style="display:flex;align-items:center;gap:6px">' +
+      '<input type="text" id="stunFwdTargetHost" value="' + esc(targetHost) + '" placeholder="例如 192.168.1.2" style="flex:1">' +
+      '<span style="font-size:14px;color:#555">:</span>' +
+      '<input type="number" id="stunFwdTargetPort" value="' + esc(targetPort) + '" min="1" max="65535" placeholder="端口" style="width:110px;flex:0 0 110px">' +
+    '</div></div>' +
+    '<div style="font-size:12px;color:#888;line-height:1.6;margin:-2px 0 10px 96px">明文 HTTP 自动 301 跳转 HTTPS；外网域名来自已有公网穿透规则，自动使用其 IPv6 中转域名监听固定端口。</div>' +
+    '<div class="modal-actions">' +
+      '<button class="btn" onclick="stunCloseModal()">取消</button>' +
+      '<button class="btn btn-primary" id="stunFwdSaveBtn" onclick="saveStunFwd()">保存</button>' +
+    '</div>';
+  openModal();
+  stunFwdUpdateHint();
+}
+
+async function saveStunFwd() {
+  var entryDomain = String(($('stunFwdEntryDomain') && $('stunFwdEntryDomain').value) || '').trim();
+  var entryPort = parseInt(($('stunFwdEntryPort') && $('stunFwdEntryPort').value) || '0', 10);
+  var targetHost = String(($('stunFwdTargetHost') && $('stunFwdTargetHost').value) || '').trim();
+  var targetPort = parseInt(($('stunFwdTargetPort') && $('stunFwdTargetPort').value) || '0', 10);
+  if (!entryDomain) { showToast('请选择公网穿透规则的外网域名', 'warning'); return; }
+  if (!(entryPort >= 1 && entryPort <= 65535)) { showToast('外网固定端口需为 1-65535', 'warning'); return; }
+  if (!targetHost) { showToast('请填写内网地址', 'warning'); return; }
+  if (!(targetPort >= 1 && targetPort <= 65535)) { showToast('内网端口需为 1-65535', 'warning'); return; }
+  var cur = stunFwdEditId ? (stunState.ipv6_forwards || []).find(function (x) { return String(x.id) === String(stunFwdEditId); }) : null;
+  var body = {
+    remark: ($('stunFwdRemark') && $('stunFwdRemark').value || '').trim(),
+    entry_domain: entryDomain,
+    entry_port: entryPort,
+    target_host: targetHost,
+    target_port: targetPort,
+    enabled: cur ? !!cur.enabled : true
+  };
+  var btn = $('stunFwdSaveBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
+  try {
+    var url = stunFwdEditId ? ('/api/stun/ipv6-forwards/' + encodeURIComponent(stunFwdEditId)) : '/api/stun/ipv6-forwards';
+    var method = stunFwdEditId ? 'PUT' : 'POST';
+    var d = await api(url, method, body);
+    if (d && d.success) {
+      showToast(d.message || '已保存', 'success');
+      stunCloseModal();
+      await refreshStun(false);
+      stunLoadLogs(false);
+    } else {
+      showToast((d && d.message) || '保存失败', 'error', 6000);
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+  }
+}
+
+async function toggleStunFwd(id) {
+  var d = await api('/api/stun/ipv6-forwards/' + encodeURIComponent(id) + '/toggle', 'POST');
+  showToast((d && d.message) || (d && d.success ? '已更新' : '操作失败'), d && d.success ? 'success' : 'error');
+  if (d && d.success) { await refreshStun(false); await stunLoadLogs(false); }
+}
+
+async function deleteStunFwd(id) {
+  var ok = await confirmAction('确定要删除该应用端口映射规则吗？', { title: '确认删除', okText: '确认删除' });
+  if (!ok) return;
+  var d = await api('/api/stun/ipv6-forwards/' + encodeURIComponent(id), 'DELETE');
+  showToast((d && d.message) || (d && d.success ? '已删除' : '删除失败'), d && d.success ? 'success' : 'error');
+  if (d && d.success) {
+    stunState.ipv6_forwards = (stunState.ipv6_forwards || []).filter(function (x) { return String(x.id) !== String(id); });
+    renderStunForwards();
     refreshStun(false);
     stunLoadLogs(false);
   }

@@ -11,6 +11,8 @@ import time
 import threading
 import shutil
 import secrets
+import socket
+import ipaddress
 import zipfile
 import mimetypes
 from pathlib import Path
@@ -159,6 +161,43 @@ def _sync_share_firewall():
         sync_firewall()
     except Exception as e:
         log.warning(f"分享防火墙同步失败: {e}")
+
+
+_share_fw_sync_lock = threading.Lock()
+_share_fw_sync_running = False
+_share_fw_sync_pending = False
+
+
+def _sync_share_firewall_async():
+    """后台同步分享防火墙(含 firewall reload, 可能耗时数秒)。
+    分享创建/编辑/撤销立即返回, 不阻塞前端请求。"""
+    global _share_fw_sync_running, _share_fw_sync_pending
+    with _share_fw_sync_lock:
+        if _share_fw_sync_running:
+            _share_fw_sync_pending = True
+            return
+        _share_fw_sync_running = True
+
+    def _worker():
+        global _share_fw_sync_running, _share_fw_sync_pending
+        while True:
+            try:
+                _sync_share_firewall()
+            except Exception as e:
+                log.warning(f"分享防火墙后台同步失败: {e}")
+            with _share_fw_sync_lock:
+                if _share_fw_sync_pending:
+                    _share_fw_sync_pending = False
+                    continue
+                _share_fw_sync_running = False
+                return
+
+    try:
+        threading.Thread(target=_worker, daemon=True, name="share-fw-sync").start()
+    except Exception:
+        with _share_fw_sync_lock:
+            _share_fw_sync_running = False
+        _sync_share_firewall()
 
 
 def _safe_path(user_path, base=SHARE_ROOT):
@@ -669,6 +708,40 @@ def _umount_stale(mp):
             log.warning(f"清理半死挂载点 {mp} 失败: {e}")
 
 
+def _resolve_smb_mount_ip(server):
+    """解析 SMB 服务器域名对应的连接地址, 供 mount 的 ip= 选项使用。
+    本机 mount.cifs 对只有 IPv6 AAAA 的域名会报 Unable to determine destination address /
+    Host is unreachable; 显式传 ip=<地址>(IPv4 或 IPv6 均可)可正常连接。
+    服务器本身就是字面 IP 时无需返回 ip=。"""
+    if not server or not str(server).startswith("//"):
+        return ""
+    host = str(server).lstrip("/").split("/", 1)[0].strip().strip("[]")
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return ""
+    except Exception:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except Exception:
+        return ""
+    v4, v6 = [], []
+    for fam, _st, _proto, _canon, sockaddr in infos:
+        if not sockaddr:
+            continue
+        addr = str(sockaddr[0] or "").split("%")[0]
+        if not addr:
+            continue
+        if fam == socket.AF_INET:
+            v4.append(addr)
+        elif fam == socket.AF_INET6:
+            v6.append(addr)
+    addrs = list(dict.fromkeys(v4 + v6))
+    return addrs[0] if addrs else ""
+
+
 def _do_mount(entry, timeout=20):
     """挂载单个 SMB. 返回 (ok, rtype, reason). rtype: ok/auth/config/network
     修复(2026-08-28): 先连通性预检, 不通则清理半死挂载点并返回不可达, 绝不碰ismount/makedirs(不卡死);
@@ -686,8 +759,12 @@ def _do_mount(entry, timeout=20):
     # 确保挂载点目录存在(用 mkdir -p 命令, 避免 python 对半死目录 stat 卡死)
     system.run_shell(f"mkdir -p {mp} 2>/dev/null")
     src = f"//{entry['server'].lstrip('/')}/{entry['share']}"
-    cmd = ["mount", "-t", "cifs", src, mp,
-           "-o", f"username={entry.get('username','')},password={entry.get('password','')},iocharset=utf8,vers=3.0"]
+    opts = f"username={entry.get('username','')},password={entry.get('password','')},iocharset=utf8,vers=3.0"
+    # 域名解析为 IPv4/IPv6 后显式传给 cifs 内核, 否则只有 AAAA 的域名(DDNS+端口转发)无法挂载
+    mount_ip = _resolve_smb_mount_ip(entry.get("server", ""))
+    if mount_ip:
+        opts += f",ip={mount_ip}"
+    cmd = ["mount", "-t", "cifs", src, mp, "-o", opts]
     ok, out = system.run(cmd, timeout=timeout)
     if ok:
         _mount_success_clear(mp)
@@ -953,7 +1030,7 @@ async def create_share(body: ShareIn):
         "enabled": body.enabled,
     })
     _save(TOKENS_FILE, tokens)
-    _sync_share_firewall()
+    _sync_share_firewall_async()
     log.info(f"创建分享 {body.path} (token={token[:6]}...)")
     return {"success": True, "data": {"token": token,
                                       "url": f"/dl/{token}"}}
@@ -971,7 +1048,7 @@ async def revoke_share(token: str):
     tokens = _load(TOKENS_FILE, [])
     tokens = [t for t in tokens if t.get("token") != token]
     _save(TOKENS_FILE, tokens)
-    _sync_share_firewall()
+    _sync_share_firewall_async()
     return {"success": True, "message": "分享已撤销"}
 
 
@@ -996,7 +1073,7 @@ async def edit_share(token: str, body: ShareEditIn):
             if body.rate_limit is not None:
                 t["rate_limit"] = max(0, float(body.rate_limit))
             _save(TOKENS_FILE, tokens)
-            _sync_share_firewall()
+            _sync_share_firewall_async()
             return {"success": True, "message": "已更新"}
     raise HTTPException(404, "分享不存在")
 
@@ -1053,7 +1130,7 @@ def _purge_expired_tokens(force=False):
                 changed = True
         if changed:
             _save(TOKENS_FILE, tokens)
-            _sync_share_firewall()
+            _sync_share_firewall_async()
     except Exception:
         pass
 
@@ -1191,7 +1268,10 @@ async def download_with_token(token: str, path: str = ""):
             return _SR(
                 _rate_limited_stream(file_chunks(), mbps),
                 media_type="application/octet-stream",
-                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_up.quote(target.name)}"},
+                headers={
+                    "Content-Disposition": f"attachment; filename*=UTF-8''{_up.quote(target.name)}",
+                    "Content-Length": str(target.stat().st_size),
+                },
             )
         return FileResponse(str(target), filename=target.name)
     # 文件夹:实时 zip
@@ -1277,10 +1357,12 @@ def _render_share_dir(token, share, target_dir):
     )
 
 
-def _stream_zip(folder: Path, mbps=0, compress=True):
+def _stream_zip(folder: Path, mbps=0, compress=False):
     """把文件夹实时流式打包成 zip 下载(飞牛式秒开).
     逐文件边读边写(不整包进内存), 立即 yield 不阻塞, 大文件夹也秒弹下载框;
-    用 data descriptor + 手动 central directory, 边打包边传."""
+    用 data descriptor + 手动 central directory, 边打包边传。
+    默认不压缩(store): 路由器 CPU 做 deflate 时只有几 MB/s, 原样打包可跑满 NAS/网络速度;
+    store 模式下可预先算出 zip 总大小, 通过 Content-Length 让浏览器显示文件总大小和进度。"""
     import struct
     import binascii
     import zlib
@@ -1297,12 +1379,29 @@ def _stream_zip(folder: Path, mbps=0, compress=True):
     def _zname(p):
         return str(p.relative_to(folder.parent)).replace("\\", "/")
 
+    # 提前收集文件列表与大小; store 模式下据此精确计算 zip 总字节数作为 Content-Length
+    entries = []
+    for f in sorted(folder.rglob("*"), key=lambda x: str(x)):
+        if not f.is_file():
+            continue
+        try:
+            sz = int(f.stat().st_size)
+        except Exception:
+            continue
+        entries.append((f, _zname(f).encode("utf-8"), sz))
+
+    total_size = None
+    if not compress:
+        total = 22  # EOCD
+        for _f, zn, sz in entries:
+            total += 30 + len(zn) + sz + 16  # local header + data + data descriptor
+            total += 46 + len(zn)            # central directory record
+        total_size = total
+
     def zip_gen():
-        files = [f for f in sorted(folder.rglob("*"), key=lambda x: str(x)) if f.is_file()]
         cdir_records = []  # (crc, size_out, size_in, zname_bytes, local_offset)
         stream_off = 0  # 累积字节偏移
-        for f in files:
-            zname = _zname(f).encode("utf-8")
+        for f, zname, _fsz in entries:
             nl = len(zname)
             local_offset = stream_off  # 本文件 local header 起始偏移
             # local file header
@@ -1318,7 +1417,7 @@ def _stream_zip(folder: Path, mbps=0, compress=True):
             comp = zlib.compressobj(6, zlib.DEFLATED, -15) if method_type == 8 else None
             with open(f, "rb") as fh:
                 while True:
-                    chunk = fh.read(512 * 1024)
+                    chunk = fh.read(1024 * 1024)
                     if not chunk:
                         break
                     size_in += len(chunk)
@@ -1360,10 +1459,13 @@ def _stream_zip(folder: Path, mbps=0, compress=True):
         yield eocd
 
     fname = _up.quote(folder.name or "download")
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{fname}.zip"}
+    if total_size is not None:
+        headers["Content-Length"] = str(total_size)
     return StreamingResponse(
         _rate_limited_stream(zip_gen(), mbps),
         media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}.zip"},
+        headers=headers,
     )
 
 

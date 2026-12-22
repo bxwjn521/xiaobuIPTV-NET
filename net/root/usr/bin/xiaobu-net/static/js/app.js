@@ -33,6 +33,12 @@ function showToast(msg,type,duration){
   t.className='toast toast-'+type;t.textContent=msg;
   c.appendChild(t);
   setTimeout(function(){t.style.opacity='0';t.style.transition='opacity .3s';setTimeout(function(){t.remove()},300)},ms);
+  return t;
+}
+function hideToast(t){
+  if(!t||!t.parentNode) return;
+  t.style.opacity='0';t.style.transition='opacity .2s';
+  setTimeout(function(){try{t.remove()}catch(e){}},200);
 }
 
 // ===== 刷新按钮加载回馈 =====
@@ -1991,12 +1997,26 @@ async function shareBasePrefix(){
   return _shareBaseCache||location.origin;
 }
 async function shareFile(p,name){
-  var d=await api('/api/share/share','POST',{path:p,name:name});
-  if(d.success&&d.data){
-    var base=await shareBasePrefix();
-    var url=base+'/dl/'+d.data.token;
-    copyToClipboard(url,'分享链接已复制到剪贴板');
+  // 点击后立刻在右上角提示，不等后端返回
+  var waitToast=showToast('正在创建分享链接…','info',120000);
+  var d=null;
+  try{
+    d=await api('/api/share/share','POST',{path:p,name:name});
+  }catch(e){
+    hideToast(waitToast);
+    showToast('分享失败: '+((e&&e.message)||e),'error',6000);
+    return;
+  }
+  hideToast(waitToast);
+  if(d&&d.success&&d.data&&d.data.token){
+    showToast('分享链接创建完成','success');
     refreshTokens();
+    // 对外地址查询与复制放到后台完成，不阻塞“创建完成”提示
+    shareBasePrefix().then(function(base){
+      copyToClipboard(base+'/dl/'+d.data.token,'分享链接已复制到剪贴板');
+    }).catch(function(){
+      copyToClipboard(location.origin+'/dl/'+d.data.token,'分享链接已复制到剪贴板');
+    });
   }else{
     // 含去重/失败提示(detail 是 FastAPI 错误信息), 停留更久说明原因
     var msg=(d&&(d.message||d.detail))||'创建分享失败';
@@ -3190,17 +3210,21 @@ var _backupParsed=null;
 
 function backupCountsHtml(c){
   c=c||{};
-  var oc=c.openclash||{}, dh=c.dhcp||{}, mi=c.multiipv6||{}, dn=c.ddns||{}, ce=c.cert||{}, wg=c.wireguard||{}, st=c.stun||{};
+  var oc=c.openclash||{}, dh=c.dhcp||{}, mi=c.multiipv6||{}, dn=c.ddns||{}, ce=c.cert||{}, wg=c.wireguard||{}, st=c.stun||{}, sh=c.share||{}, v6=c.ipv6||{};
+  var v6Names={pd:'PD 模式',nat:'NAT6 模式',relay:'中继模式',half:'半 IPv6',off:'关闭 IPv6'};
+  var v6Txt=v6.mode?(v6Names[v6.mode]||v6.mode):'未识别';
   var rows=[
     ['🛡 OpenClash设置','直连规则 '+(oc.rules||0)+' 条 · DNS定向 '+(oc.dns_map||0)+' 条 · Fake-IP '+(oc.fake_domains||0)+' 条 · 主域后缀 '+(oc.tlds||0)+' 项'],
     ['📌 DHCP','服务参数 · 静态绑定 '+(dh.binds||0)+' 条 · 网关 '+(dh.gateways||0)+' 个'],
     ['🎭 多IPv6地址','条目 '+(mi.entries||0)+' 条'],
     ['🔄 DDNS','记录 '+(dn.records||0)+' 条 · 服务商账号 '+(dn.accounts||0)+' 个'],
     ['🔌 端口转发','规则 '+(c.portfwd||0)+' 条'],
-    ['🔀 反向代理','规则 '+(c.rp||0)+' 条'],
-    ['🔐 WireGuard','客户端配置 '+(wg.peers||0)+' 个 · 全局设置 / 服务端密钥 / 客户端密钥与 PSK（含旧密钥）'],
     ['🌐 IPv4公网穿透','规则 '+(st.tunnels||0)+' 条 · Cloudflare 接入配置 / 全局设置（含 Token/KV）'],
-    ['🔒 SSL证书','证书 '+(ce.certs||0)+' 张 · 服务商账号 '+(ce.accounts||0)+' 个（含 crt/key 文件）']
+    ['🔐 WireGuard','客户端配置 '+(wg.peers||0)+' 个 · 全局设置 / 服务端密钥 / 客户端密钥与 PSK（含旧密钥）'],
+    ['🔀 反向代理','规则 '+(c.rp||0)+' 条'],
+    ['🔒 SSL证书','证书 '+(ce.certs||0)+' 张 · 服务商账号 '+(ce.accounts||0)+' 个（含 crt/key 文件）'],
+    ['📁 SMB共享','SMB挂载 '+(sh.mounts||0)+' 条 · 分享链接 '+(sh.tokens||0)+' 条 · 系统SMB '+(sh.system_smb?'已启用':'已禁用')],
+    ['🔢 IPV6设置','当前模式：'+v6Txt]
   ];
   return rows.map(function(r){
     return '<div style="display:flex;gap:10px"><span style="min-width:130px">'+r[0]+'</span><span style="color:#888">'+r[1]+'</span></div>';
@@ -3209,7 +3233,7 @@ function backupCountsHtml(c){
 
 function backupDeriveCounts(d){
   var s=(d&&d.sections)||d||{};
-  var oc=s.openclash||{}, dh=s.dhcp||{}, mi=s.multiipv6||{}, dn=s.ddns||{}, ce=s.cert||{}, wg=s.wireguard||{}, st=s.stun||{};
+  var oc=s.openclash||{}, dh=s.dhcp||{}, mi=s.multiipv6||{}, dn=s.ddns||{}, ce=s.cert||{}, wg=s.wireguard||{}, st=s.stun||{}, sh=s.share||{}, v6=s.ipv6||{};
   return {
     openclash:{
       rules:(oc.rules||[]).length,
@@ -3221,10 +3245,16 @@ function backupDeriveCounts(d){
     multiipv6:{entries:(mi.entries||[]).length},
     ddns:{records:(dn.records||[]).length,accounts:Object.keys(dn.accounts||{}).length},
     portfwd:(s.portfwd||[]).length,
-    rp:(s.rp||[]).length,
-    wireguard:{peers:(wg.peers||[]).length,enabled:!!((wg.settings||{}).enabled)},
     stun:{tunnels:(st.tunnels||[]).length,cloudflare:!!((st.cloudflare||{}).token)},
-    cert:{certs:(ce.certs||[]).length,accounts:Object.keys(ce.accounts||{}).length}
+    wireguard:{peers:(wg.peers||[]).length,enabled:!!((wg.settings||{}).enabled)},
+    rp:(s.rp||[]).length,
+    cert:{certs:(ce.certs||[]).length,accounts:Object.keys(ce.accounts||{}).length},
+    share:{
+      mounts:(sh.mounts||[]).length,
+      tokens:(sh.tokens||[]).length,
+      system_smb:!!((sh.system_smb||{}).enabled)
+    },
+    ipv6:{mode:v6.mode||''}
   };
 }
 
@@ -3286,7 +3316,7 @@ function backupFileSelected(){
       var sections=d.sections;
       if(!sections||typeof sections!=='object'||Array.isArray(sections)){
         sections={};
-        ['openclash','dhcp','multiipv6','ddns','portfwd','rp','wireguard','stun','cert'].forEach(function(k){ if(d[k]!==undefined) sections[k]=d[k]; });
+        ['openclash','dhcp','multiipv6','ddns','portfwd','stun','wireguard','rp','cert','share','ipv6'].forEach(function(k){ if(d[k]!==undefined) sections[k]=d[k]; });
         if(Object.keys(sections).length) d.sections=sections;
       }
       if(!sections||!Object.keys(sections).length) throw new Error('备份文件里没有可导入的配置');
@@ -3308,7 +3338,7 @@ function backupFileSelected(){
 async function backupDoImport(){
   if(!_backupParsed){ showToast('请先选择备份文件','warning'); return; }
   var ok=await confirmAction(
-    '导入会用备份文件<b>覆盖</b>当前所有对应分类的配置，并重启相关服务（OpenClash / dnsmasq / nginx），期间可能短暂断网。<br><br>WireGuard 的服务端/客户端公私钥、预共享密钥和隧道地址也会使用备份中的值覆盖本地，以保证备份里的客户端配置可连接。<br><br>确定继续导入吗？',
+    '导入会用备份文件<b>覆盖</b>当前所有对应分类的配置，并重启相关服务（OpenClash / dnsmasq / nginx），期间可能短暂断网。<br><br><b>公网穿透（含打洞规则、应用端口映射）会先清空当前全部规则与配置，再按备份内容完整覆盖。</b><br><br>WireGuard 的服务端/客户端公私钥、预共享密钥和隧道地址也会使用备份中的值覆盖本地，以保证备份里的客户端配置可连接。<br><br>确定继续导入吗？',
     {title:'确认导入备份',okText:'确认导入',cancelText:'取消'}
   );
   if(!ok) return;
@@ -3329,7 +3359,7 @@ async function backupDoImport(){
 function backupRenderResult(d){
   var box=$('backupImportResult');
   if(!box) return;
-  var labels={cert:'SSL证书',openclash:'OpenClash设置',dhcp:'DHCP',multiipv6:'多IPv6地址',ddns:'DDNS',portfwd:'端口转发',rp:'反向代理',wireguard:'WireGuard',stun:'IPv4公网穿透'};
+  var labels={openclash:'OpenClash设置',dhcp:'DHCP',multiipv6:'多IPv6地址',ddns:'DDNS',portfwd:'端口转发',stun:'IPv4公网穿透',wireguard:'WireGuard',rp:'反向代理',cert:'SSL证书',share:'SMB共享',ipv6:'IPV6设置'};
   var res=(d&&d.data&&d.data.results)||{};
   var h='<div style="font-weight:600;margin-bottom:4px">'+(d&&d.success?'✅ 导入完成':'⚠️ 导入完成（部分失败）')+'</div>';
   Object.keys(labels).forEach(function(k){
