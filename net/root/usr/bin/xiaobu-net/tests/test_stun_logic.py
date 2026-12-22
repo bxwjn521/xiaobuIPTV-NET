@@ -249,7 +249,7 @@ class TestHealthCheck(unittest.TestCase):
 
 
 class TestHealthAutoRestart(unittest.TestCase):
-    def _call(self, rt, natmap_bad=True, now=1000):
+    def _call(self, rt, natmap_bad=True, now=1000, batch=False):
         tunnel = {
             "id": "tid-health",
             "remark": "NAS",
@@ -264,8 +264,9 @@ class TestHealthAutoRestart(unittest.TestCase):
         with mock.patch.object(stun, "_rt_update", side_effect=fake_update), \
              mock.patch.object(stun, "_kill_pid", side_effect=lambda p: calls["kill"].append(p)), \
              mock.patch.object(stun, "_save_state"), \
+             mock.patch.object(stun, "_natmap_diag_text", return_value="诊断信息"), \
              mock.patch.object(stun, "_log", side_effect=lambda m: calls["log"].append(m)):
-            restarted = stun._restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now)
+            restarted = stun._restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now, batch=batch)
         return restarted, calls
 
     def test_restarts_after_threshold_and_clears_public_mapping(self):
@@ -343,6 +344,89 @@ class TestHealthAutoRestart(unittest.TestCase):
         self.assertEqual(calls["kill"], [])
         self.assertEqual(rt.get("health_fail_count"), 0)
         self.assertEqual(rt.get("health_restart_count"), 0)
+
+    def test_first_failure_and_restart_logs_include_diagnostic(self):
+        rt = {
+            "status": "运行中",
+            "pid": 1234,
+            "bind_port": 46864,
+            "public_ip": "1.2.3.4",
+            "public_port": 22375,
+            "health_ok": False,
+            "health_error": "本地绑定端口 46864 未监听",
+        }
+        restarted, calls = self._call(rt, True, now=1000)
+        self.assertFalse(restarted)
+        self.assertTrue(any("健康检查失败 1/2" in m and "诊断信息" in m for m in calls["log"]))
+        restarted, calls = self._call(rt, True, now=1010)
+        self.assertTrue(restarted)
+        self.assertTrue(any("自动重启 natmap" in m and "诊断信息" in m for m in calls["log"]))
+
+    def test_batch_restart_uses_waiting_status(self):
+        rt = {
+            "status": "运行中",
+            "pid": 1234,
+            "bind_port": 46864,
+            "health_ok": False,
+            "health_error": "本地绑定端口 46864 未监听",
+        }
+        self._call(rt, True, now=1000, batch=True)
+        self.assertFalse(rt.get("health_fail_count") == 0)
+        restarted, calls = self._call(rt, True, now=1010, batch=True)
+        self.assertTrue(restarted)
+        self.assertEqual(rt["status"], "等待启动")
+        self.assertEqual(rt["next_start_at"], 1011)
+        self.assertTrue(any("批量恢复队列" in m for m in calls["log"]))
+
+
+class TestNatmapDiag(unittest.TestCase):
+    def test_local_tcp_socket_summary_parses_proc(self):
+        data = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 96190C0A:B710 060606DF:0050 01 00000000:00000000 00:00000000 00000000     0        0 1\n"
+        )
+        with mock.patch("builtins.open", mock.mock_open(read_data=data)):
+            text = stun._local_tcp_sockets_for_port(46864)
+        self.assertIn("10.12.25.150:46864->223.6.6.6:80 ESTABLISHED", text)
+
+    def test_conntrack_summary_parses(self):
+        data = (
+            "ipv4     2 tcp      6 7435 ESTABLISHED src=10.12.25.150 dst=223.6.6.6 "
+            "sport=44343 dport=80 packets=76 bytes=6180 src=223.6.6.6 dst=10.12.25.150 "
+            "sport=80 dport=44343 packets=39 bytes=7808 [ASSURED] mark=0 zone=0 use=2\n"
+        )
+        with mock.patch("builtins.open", mock.mock_open(read_data=data)):
+            text = stun._conntrack_diag_for_port(44343)
+        self.assertIn("10.12.25.150:44343->223.6.6.6:80 ESTABLISHED", text)
+        self.assertIn("pkt=76 bytes=6180", text)
+
+    def test_diag_text_contains_key_fields(self):
+        tunnel = {"id": "tid1", "remark": "NAS", "bind_port": 46864}
+        rt = {
+            "pid": 1234,
+            "status": "运行中",
+            "bind_port": 46864,
+            "public_ip": "1.2.3.4",
+            "public_port": 22375,
+            "health_error": "本地绑定端口 46864 未监听",
+        }
+        cfg = {"settings": {
+            "http_keepalive": "223.6.6.6:80",
+            "keepalive": 10,
+            "wan_iface": "pppoe-PPPOE",
+        }}
+        with mock.patch.object(stun, "_pid_alive", return_value=True), \
+             mock.patch.object(stun, "_local_tcp_sockets_for_port", return_value="无socket"), \
+             mock.patch.object(stun, "_conntrack_diag_for_port", return_value="无记录"), \
+             mock.patch.object(stun, "_natmap_log_tail", return_value="Start TCP keep-alive service failed."):
+            text = stun._natmap_diag_text(tunnel, rt, cfg)
+        for want in (
+            "规则=NAS", "pid=1234(存活)", "状态=运行中", "绑定端口=46864",
+            "公网映射=1.2.3.4:22375", "保活目标=223.6.6.6:80", "间隔=10s",
+            "本地TCP=无socket", "conntrack=无记录",
+            "natmap日志尾=Start TCP keep-alive service failed.",
+        ):
+            self.assertIn(want, text)
 
 
 class TestWanChangeRestart(unittest.TestCase):
@@ -911,7 +995,7 @@ class TestChooseStun(unittest.TestCase):
         stun._stun_cache["key"] = ""
         stun._stun_cache["ts"] = 0
 
-    def test_picks_first_udp_responsive_server(self):
+    def test_picks_first_tcp_responsive_server(self):
         cfg = {
             "settings": {
                 "stun_host": "bad.example.com",
@@ -929,34 +1013,34 @@ class TestChooseStun(unittest.TestCase):
         }
         probed = []
 
-        def fake_probe(ip, port, timeout=1.0):
+        def fake_probe(ip, port, timeout=1.5):
             probed.append(ip)
             return 25.0 if ip == "2.2.2.2" else None
 
         with mock.patch.object(stun, "_resolve_a_dns", side_effect=lambda h: dns.get(h, [])), \
-             mock.patch.object(stun, "_udp_stun_probe", side_effect=fake_probe):
+             mock.patch.object(stun, "_tcp_stun_probe", side_effect=fake_probe):
             val = stun._choose_stun(cfg)
         self.assertEqual(val, ("2.2.2.2", 3478, "good-cn.example.com"))
         # 坏服务器探测失败后继续找下一个, 找到即停止, 不再探测后面的服务器
         self.assertEqual(probed, ["1.1.1.1", "2.2.2.2"])
 
-    def test_udp_probe_ignores_tcp_only_server(self):
-        cfg = {"settings": {"stun_host": "tcp-only.example.com", "stun_port": 3478,
-                            "stun_fallbacks": [{"host": "udp-ok.example.com", "port": 3478}]}}
-        dns = {"tcp-only.example.com": ["1.1.1.1"], "udp-ok.example.com": ["2.2.2.2"]}
+    def test_tcp_probe_ignores_udp_only_server(self):
+        cfg = {"settings": {"stun_host": "udp-only.example.com", "stun_port": 3478,
+                            "stun_fallbacks": [{"host": "tcp-ok.example.com", "port": 3478}]}}
+        dns = {"udp-only.example.com": ["1.1.1.1"], "tcp-ok.example.com": ["2.2.2.2"]}
 
-        def fake_probe(ip, port, timeout=1.0):
+        def fake_probe(ip, port, timeout=1.5):
             return 30.0 if ip == "2.2.2.2" else None
 
         with mock.patch.object(stun, "_resolve_a_dns", side_effect=lambda h: dns.get(h, [])), \
-             mock.patch.object(stun, "_udp_stun_probe", side_effect=fake_probe):
+             mock.patch.object(stun, "_tcp_stun_probe", side_effect=fake_probe):
             val = stun._choose_stun(cfg)
-        self.assertEqual(val, ("2.2.2.2", 3478, "udp-ok.example.com"))
+        self.assertEqual(val, ("2.2.2.2", 3478, "tcp-ok.example.com"))
 
     def test_fallback_to_first_resolved_when_none_responsive(self):
         cfg = {"settings": {"stun_host": "a.example.com", "stun_port": 3478, "stun_fallbacks": []}}
         with mock.patch.object(stun, "_resolve_a_dns", return_value=["1.2.3.4"]), \
-             mock.patch.object(stun, "_udp_stun_probe", return_value=None):
+             mock.patch.object(stun, "_tcp_stun_probe", return_value=None):
             val = stun._choose_stun(cfg)
         self.assertEqual(val, ("1.2.3.4", 3478, "a.example.com"))
 
@@ -1139,6 +1223,66 @@ class TestHealthBatchGuardAndFirewallReload(unittest.TestCase):
         stun._rt = {"t1": {"status": "运行中"}}
         self.assertFalse(stun._tunnel_queue_busy())
         self.assertFalse(stun._fw_reload_blocked())
+
+    def test_deferred_reload_waits_for_whole_batch_and_runs_once(self):
+        stun._rt = {
+            "t1": {"status": "打孔中"},
+            "t2": {"status": "等待启动"},
+            "t3": {"status": "等待启动"},
+        }
+        stun._fw_reload_pending = False
+        with mock.patch.object(stun, "_run", return_value=(True, "")) as m_run:
+            self.assertFalse(stun._reload_firewall(force=False))
+            self.assertTrue(stun._fw_reload_pending)
+            self.assertFalse(stun._flush_deferred_firewall_reload())
+            self.assertEqual(m_run.call_count, 0)
+            stun._rt = {k: {"status": "运行中"} for k in ("t1", "t2", "t3")}
+            self.assertTrue(stun._flush_deferred_firewall_reload())
+            self.assertFalse(stun._fw_reload_pending)
+        m_run.assert_called_once_with(["/etc/init.d/firewall", "reload"], timeout=15)
+
+    def test_handle_health_failures_marks_all_in_batch(self):
+        stun._rt = {
+            "t1": {"status": "运行中", "pid": 111, "bind_port": 41001},
+            "t2": {"status": "运行中", "pid": 222, "bind_port": 41002},
+            "t3": {"status": "运行中", "pid": 333, "bind_port": 41003},
+        }
+        tunnels = [
+            {"id": "t1", "remark": "A", "enabled": True, "bind_port": 41001},
+            {"id": "t2", "remark": "B", "enabled": True, "bind_port": 41002},
+            {"id": "t3", "remark": "C", "enabled": True, "bind_port": 41003},
+        ]
+        calls = []
+
+        def fake_restart(tunnel, rt, natmap_bad, now=None, batch=False):
+            calls.append((tunnel["id"], batch))
+            rt.update(status="等待启动", pid=0)
+            return True
+
+        with mock.patch.object(stun, "_restart_unhealthy_tunnel_if_needed", side_effect=fake_restart), \
+             mock.patch.object(stun, "_log") as m_log:
+            n = stun._handle_health_failures(
+                [(t, stun._rt[t["id"]]) for t in tunnels], 1000
+            )
+        self.assertEqual(n, 3)
+        self.assertEqual(calls, [("t1", True), ("t2", True), ("t3", True)])
+        self.assertTrue(all(stun._rt[t["id"]]["status"] == "等待启动" for t in tunnels))
+        self.assertTrue(any("批量自愈" in str(c.args[0]) for c in m_log.call_args_list))
+
+    def test_handle_health_failures_single_uses_non_batch(self):
+        stun._rt = {"t1": {"status": "运行中", "pid": 111, "bind_port": 41001}}
+        t1 = {"id": "t1", "remark": "A", "enabled": True, "bind_port": 41001}
+        calls = []
+
+        def fake_restart(tunnel, rt, natmap_bad, now=None, batch=False):
+            calls.append((tunnel["id"], batch))
+            return True
+
+        with mock.patch.object(stun, "_restart_unhealthy_tunnel_if_needed", side_effect=fake_restart), \
+             mock.patch.object(stun, "_log"):
+            n = stun._handle_health_failures([(t1, stun._rt["t1"])], 1000)
+        self.assertEqual(n, 1)
+        self.assertEqual(calls, [("t1", False)])
 
 
 if __name__ == "__main__":

@@ -79,20 +79,18 @@ DEFAULT_CFG = {
     },
     "settings": {
         "wan_iface": "",
-        "stun_host": "stun.chat.bilibili.com",
+        "stun_host": "stun.bethesda.net",
         "stun_port": 3478,
         "stun_fallbacks": [
-            {"host": "stun.hitv.com", "port": 3478},
-            {"host": "stun.miwifi.com", "port": 3478},
-            {"host": "stun.bethesda.net", "port": 3478},
             {"host": "stun.siplogin.de", "port": 3478},
             {"host": "stun.hot-chilli.net", "port": 3478},
-            {"host": "stun.files.fm", "port": 3478},
-            {"host": "stun.threema.ch", "port": 3478},
             {"host": "stun.sonetel.net", "port": 3478},
             {"host": "stun.signalwire.com", "port": 3478},
             {"host": "stun.frozenmountain.com", "port": 3478},
+            {"host": "stun.threema.ch", "port": 3478},
             {"host": "stun.sip.us", "port": 3478},
+            {"host": "stun.files.fm", "port": 3478},
+            {"host": "stun.hitv.com", "port": 3478},
             {"host": "stun.voip.blackberry.com", "port": 3478},
         ],
         "http_keepalive": "223.6.6.6:80",
@@ -506,6 +504,188 @@ def _read_listen_ports_v4():
     return ports
 
 
+_TCP_STATE_NAMES = {
+    "01": "ESTABLISHED",
+    "02": "SYN_SENT",
+    "03": "SYN_RECV",
+    "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2",
+    "06": "TIME_WAIT",
+    "07": "CLOSE",
+    "08": "CLOSE_WAIT",
+    "09": "LAST_ACK",
+    "0A": "LISTEN",
+    "0B": "CLOSING",
+}
+
+
+def _hex_ipv4_addr_hex(h):
+    try:
+        raw = bytes.fromhex(str(h))
+        if len(raw) != 4:
+            return str(h)
+        return ".".join(str(b) for b in reversed(raw))
+    except Exception:
+        return str(h)
+
+
+def _local_tcp_sockets_for_port(port):
+    """读取 /proc/net/tcp，返回指定本地端口的本机 TCP socket 状态摘要。"""
+    try:
+        p = int(port)
+    except Exception:
+        return "无(端口无效)"
+    rows = []
+    try:
+        with open("/proc/net/tcp", "r", encoding="ascii", errors="ignore") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) < 4:
+                    continue
+                local, remote, state = cols[1], cols[2], cols[3]
+                if ":" not in local or ":" not in remote:
+                    continue
+                try:
+                    lport = int(local.rsplit(":", 1)[1], 16)
+                except Exception:
+                    continue
+                if lport != p:
+                    continue
+                lip = _hex_ipv4_addr_hex(local.rsplit(":", 1)[0])
+                rip = _hex_ipv4_addr_hex(remote.rsplit(":", 1)[0])
+                try:
+                    rport = int(remote.rsplit(":", 1)[1], 16)
+                except Exception:
+                    rport = 0
+                st = _TCP_STATE_NAMES.get(state.upper(), state.upper())
+                if st == "LISTEN":
+                    rows.append(f"{lip}:{lport} LISTEN")
+                else:
+                    rows.append(f"{lip}:{lport}->{rip}:{rport} {st}")
+    except Exception as e:
+        return f"读取/proc/net/tcp失败({e})"
+    if not rows:
+        return "无socket"
+    uniq = []
+    for r in rows:
+        if r not in uniq:
+            uniq.append(r)
+    shown = uniq[:4]
+    more = f" 等{len(uniq)}条" if len(uniq) > len(shown) else ""
+    return "，".join(shown) + more
+
+
+def _conntrack_diag_for_port(port):
+    """读取 IPv4 conntrack，返回指定本地端口的 TCP 连接跟踪摘要。"""
+    try:
+        p = int(port)
+    except Exception:
+        return "无(端口无效)"
+    items = []
+    try:
+        with open("/proc/net/nf_conntrack", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if " tcp " not in line:
+                    continue
+                if f"sport={p} " not in line and f"dport={p} " not in line:
+                    continue
+                m = re.search(
+                    r"ipv4\s+\d+\s+tcp\s+\d+\s+(\d+)\s+(\S+)\s+"
+                    r"src=(\S+)\s+dst=(\S+)\s+sport=(\d+)\s+dport=(\d+)\s+"
+                    r"packets=(\d+)\s+bytes=(\d+)", line)
+                if m:
+                    timeout, state, src, dst, sp, dp, pkts, byts = m.groups()
+                    items.append(
+                        f"{src}:{sp}->{dst}:{dp} {state} timeout={timeout}s pkt={pkts} bytes={byts}"
+                    )
+                else:
+                    st = "?"
+                    for s in ("ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT",
+                              "TIME_WAIT", "CLOSE_WAIT", "LAST_ACK", "CLOSE"):
+                        if f" {s} " in line or line.rstrip().endswith(f" {s}"):
+                            st = s
+                            break
+                    items.append(f"tcp state={st}")
+    except Exception as e:
+        return f"读取conntrack失败({e})"
+    if not items:
+        return "无记录"
+    uniq = []
+    for it in items:
+        if it not in uniq:
+            uniq.append(it)
+    shown = uniq[:3]
+    more = f" 等{len(uniq)}条" if len(uniq) > len(shown) else ""
+    return "，".join(shown) + more
+
+
+def _natmap_log_tail(tid, max_lines=3, max_chars=350):
+    try:
+        p = LOGS_DIR / f"{tid}.log"
+        if not p.exists():
+            return ""
+        size = p.stat().st_size
+        with open(p, "rb") as f:
+            if size > 4096:
+                f.seek(size - 4096)
+            data = f.read().decode("utf-8", errors="replace")
+        lines = [x.strip() for x in data.splitlines() if x.strip()]
+        text = " | ".join(lines[-max_lines:])
+        if len(text) > max_chars:
+            text = text[-max_chars:]
+        return text
+    except Exception:
+        return ""
+
+
+def _natmap_diag_text(tunnel, rt, cfg=None):
+    """构造 natmap 健康异常时的诊断快照(单行, 写入活动日志/系统日志)。"""
+    try:
+        if cfg is None:
+            cfg = _load_cfg()
+    except Exception:
+        cfg = {}
+    settings = (cfg or {}).get("settings") or {}
+    tid = str((tunnel or {}).get("id") or "")
+    name = (tunnel or {}).get("remark") or (tunnel or {}).get("domain") or tid
+    rt = rt or {}
+    bind_port = int(rt.get("bind_port") or (tunnel or {}).get("bind_port") or 0)
+    pid = rt.get("pid") or 0
+    try:
+        alive = bool(pid and _pid_alive(pid))
+    except Exception:
+        alive = False
+    parts = [
+        f"规则={name}",
+        f"pid={pid or '-'}({'存活' if alive else '未运行'})",
+        f"状态={rt.get('status') or '-'}",
+        f"绑定端口={bind_port or '-'}",
+        f"公网映射={rt.get('public_ip') or '-'}:{rt.get('public_port') or '-'}",
+        f"保活目标={settings.get('http_keepalive') or '-'} 间隔={settings.get('keepalive', '-')}s",
+        f"WAN={settings.get('wan_iface') or _overview.get('wan_iface') or '-'}/{_overview.get('wan_ipv4') or '-'}",
+        f"本地TCP={_local_tcp_sockets_for_port(bind_port) if bind_port else '-'}",
+        f"conntrack={_conntrack_diag_for_port(bind_port) if bind_port else '-'}",
+        f"健康错误={rt.get('health_error') or '-'}",
+    ]
+    try:
+        started = float(rt.get("started_at") or 0)
+        if started > 0:
+            parts.append(
+                f"本次启动={time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started))}"
+                f" 已运行={max(0, int(time.time() - started))}s"
+            )
+    except Exception:
+        pass
+    last_error = rt.get("last_error") or ""
+    if last_error:
+        parts.append(f"最后错误={last_error}")
+    tail = _natmap_log_tail(tid) if tid else ""
+    if tail:
+        parts.append(f"natmap日志尾={tail}")
+    return "；".join(parts)
+
+
 def _recheck_batch_natmap_failed(cfg, failed):
     """同一轮多条规则同时报告「本地绑定端口未监听」时的系统级复核。
 
@@ -536,9 +716,10 @@ def _recheck_batch_natmap_failed(cfg, failed):
     return True, still_down, ""
 
 
-def _restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now=None):
+def _restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now=None, batch=False):
     """natmap 假死自愈: 进程存活但本地绑定端口未监听(保活/转发失败)连续达阈值时,
-    只重启该规则并让下次 _start_tunnel 自动换新绑定端口; 不影响其它规则。"""
+    重启该规则并让下次 _start_tunnel 自动换新绑定端口; 不影响其它规则。
+    batch=True 时状态置为等待启动, 让本次批量恢复期间队列保持忙碌, 合并 firewall reload。"""
     if not tunnel or not isinstance(rt, dict):
         return False
     tid = tunnel.get("id")
@@ -554,19 +735,27 @@ def _restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now=None):
         if rt.get("health_fail_count"):
             _rt_update(tid, health_fail_count=0)
         return False
+    name = tunnel.get("remark") or tunnel.get("domain") or tid
+    err = rt.get("health_error") or "natmap 保活异常"
+    try:
+        diag = _natmap_diag_text(tunnel, rt)
+    except Exception:
+        diag = ""
     fail_count = int(rt.get("health_fail_count") or 0) + 1
     _rt_update(tid, health_fail_count=fail_count)
     if fail_count < STUN_HEALTH_FAIL_THRESHOLD:
+        _log(f"[{name}] 健康检查失败 {fail_count}/{STUN_HEALTH_FAIL_THRESHOLD}（{err}），继续观察｜{diag}")
         return False
     last_restart = float(rt.get("health_restart_at") or 0)
     restart_count = int(rt.get("health_restart_count") or 0)
     cooldown = min(STUN_HEALTH_RESTART_BACKOFF_MAX,
                    STUN_HEALTH_RESTART_COOLDOWN * (2 ** max(0, restart_count - 1)))
     if last_restart and (now - last_restart) < cooldown:
+        if fail_count == STUN_HEALTH_FAIL_THRESHOLD:
+            left = max(0, int(cooldown - (now - last_restart)))
+            _log(f"[{name}] 连续 {fail_count} 次健康检查失败（{err}），但自愈冷却中（剩余 {left}s），暂不重启｜{diag}")
         return False
     pid = rt.get("pid")
-    name = tunnel.get("remark") or tunnel.get("domain") or tid
-    err = rt.get("health_error") or "natmap 保活异常"
     try:
         if pid:
             _kill_pid(pid)
@@ -575,11 +764,11 @@ def _restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now=None):
     _rt_update(
         tid,
         pid=0,
-        status="重连中",
+        status="等待启动" if batch else "重连中",
         public_ip="",
         public_port=0,
         started_at=0,
-        next_start_at=int(now) + 3,
+        next_start_at=int(now) + (1 if batch else 3),
         health_ok=None,
         health_error="",
         health_checked=int(now),
@@ -589,8 +778,36 @@ def _restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now=None):
         last_error="健康检查异常，自动重启 natmap",
     )
     _save_state()
-    _log(f"[{name}] 连续 {fail_count} 次健康检查失败（{err}），自动重启 natmap 并更换绑定端口")
+    suffix = "（批量恢复队列）" if batch else ""
+    _log(f"[{name}] 连续 {fail_count} 次健康检查失败（{err}），自动重启 natmap 并更换绑定端口{suffix}｜{diag}")
     return True
+
+
+def _handle_health_failures(still_down, now):
+    """处理复核确认的失效规则列表。单条沿用原逻辑; 多条批量进入恢复队列,
+    实际打洞仍由启动队列串行执行, 期间队列保持忙碌以合并 firewall reload。"""
+    if not still_down:
+        return 0
+    is_batch = len(still_down) > 1
+    labels = []
+    for t, rt0 in still_down:
+        name = t.get("remark") or t.get("domain") or t.get("id") or "-"
+        try:
+            port = int((rt0 or {}).get("bind_port") or t.get("bind_port") or 0)
+        except Exception:
+            port = 0
+        labels.append(f"{name}({port or '-'})")
+    restarted = 0
+    for t, _rt0 in still_down:
+        try:
+            if _restart_unhealthy_tunnel_if_needed(t, _rt_get(t.get("id")), True, now, batch=is_batch):
+                restarted += 1
+        except Exception as e:
+            log.warning(f"规则自动重启异常 {t.get('id')}: {e}")
+    if is_batch and restarted:
+        _log(f"批量自愈: {len(still_down)} 条规则端口异常（{'、'.join(labels)}），"
+             f"已安排 {restarted} 条进入恢复队列；打洞串行执行，队列空闲后统一重载一次防火墙")
+    return restarted
 
 
 def _allocate_bind_port(cfg, exclude_id=None, avoid_ports=None):
@@ -1587,7 +1804,7 @@ def _tcp_stun_probe(ip, port, timeout=3.5):
 
 def _udp_stun_probe(ip, port, timeout=1.0):
     """实际发送 UDP STUN Binding 请求, 收到成功响应返回耗时(ms), 否则 None。
-    natmap 的 STUN 走 UDP, 不能只靠 TCP 端口探测判断可用性。"""
+    用于 UDP 模式(WireGuard 等); TCP 转发规则使用 _tcp_stun_probe。"""
     tid = os.urandom(12)
     pkt = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tid
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1605,10 +1822,32 @@ def _udp_stun_probe(ip, port, timeout=1.0):
         s.close()
 
 
+def _tcp_stun_probe(ip, port, timeout=1.5):
+    """实际发送 TCP STUN Binding 请求, 收到成功响应返回耗时(ms), 否则 None。
+    natmap 在 TCP 转发模式(-h 保活)下 STUN 走 TCP, UDP-only 的 STUN 服务器会导致打洞失败。"""
+    tid = os.urandom(12)
+    pkt = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tid
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    t0 = time.time()
+    try:
+        s.connect((str(ip), int(port)))
+        s.sendall(pkt)
+        data = s.recv(256)
+        if len(data) >= 20 and data[:2] == b"\x01\x01":
+            return (time.time() - t0) * 1000.0
+        return None
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
 def _choose_stun(cfg):
-    """解析并按顺序实际探测一个可用的 STUN 服务器(优先国内低延迟), 返回 (ip, port, host)"""
+    """解析并按顺序实际探测一个可用的 TCP STUN 服务器, 返回 (ip, port, host)
+    TCP 转发模式下 natmap 的 STUN 走 TCP, 因此只能用支持 TCP 3478 的服务器。"""
     st = cfg.get("settings") or {}
-    cands = [{"host": st.get("stun_host") or "stun.chat.bilibili.com",
+    cands = [{"host": st.get("stun_host") or "stun.bethesda.net",
               "port": int(st.get("stun_port") or 3478)}]
     for x in st.get("stun_fallbacks") or []:
         if isinstance(x, dict) and x.get("host"):
@@ -1621,7 +1860,7 @@ def _choose_stun(cfg):
     for c in cands:
         ips = _resolve_a_dns(c["host"])
         for ip in ips[:2]:
-            if _udp_stun_probe(ip, c["port"]) is not None:
+            if _tcp_stun_probe(ip, c["port"]) is not None:
                 val = (ip, int(c["port"]), c["host"])
                 with _lock:
                     _stun_cache["key"] = key
@@ -2820,7 +3059,12 @@ def _monitor_tick():
                         if _rt_get(t.get("id")).get("health_fail_count"):
                             _rt_update(t.get("id"), health_fail_count=0)
                 if reason != _batch_health_note:
-                    _log(f"健康检查复核: {len(failed)} 条规则同时端口未监听，暂缓自动重启（{reason}）")
+                    labels = []
+                    for t, rt0 in failed:
+                        nm = t.get("remark") or t.get("domain") or t.get("id") or "-"
+                        p = (rt0 or {}).get("bind_port") or t.get("bind_port") or 0
+                        labels.append(f"{nm}({p or '-'})")
+                    _log(f"健康检查复核: {len(failed)} 条规则同时端口未监听（{'、'.join(labels)}），暂缓自动重启（{reason}）")
                     _batch_health_note = reason
             else:
                 _batch_health_note = ""
@@ -2829,19 +3073,17 @@ def _monitor_tick():
                 for t, _rt0 in failed:
                     if str(t.get("id")) not in down_ids:
                         _restart_unhealthy_tunnel_if_needed(t, _rt_get(t.get("id")), False, now)
+                if still_down:
+                    labels = []
+                    for t, rt0 in still_down:
+                        nm = t.get("remark") or t.get("domain") or t.get("id") or "-"
+                        p = (rt0 or {}).get("bind_port") or t.get("bind_port") or 0
+                        labels.append(f"{nm}({p or '-'})")
+                    _log(f"健康检查复核: {len(failed)} 条规则同时端口未监听，复核后确认 {len(still_down)} 条仍失效（{'、'.join(labels)}）")
         else:
             _batch_health_note = ""
         if allow_restart:
-            restarted = 0
-            for t, _rt0 in still_down:
-                # 多条规则同时异常时每轮只重启 1 条, 避免所有规则瞬间同时换端口/全部失效
-                if len(still_down) > 1 and restarted >= 1:
-                    break
-                try:
-                    if _restart_unhealthy_tunnel_if_needed(t, _rt_get(t.get("id")), True, now):
-                        restarted += 1
-                except Exception as e:
-                    log.warning(f"规则自动重启异常 {t.get('id')}: {e}")
+            _handle_health_failures(still_down, now)
         _save_state()
 
     # 3. 重试 Cloudflare 同步(失败重试)
