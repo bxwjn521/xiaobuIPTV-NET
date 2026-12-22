@@ -961,5 +961,98 @@ class TestChooseStun(unittest.TestCase):
         self.assertEqual(val, ("1.2.3.4", 3478, "a.example.com"))
 
 
+class TestIpv6ForwardIdempotency(unittest.TestCase):
+    def _cfg(self):
+        return {
+            "cloudflare": {"zone_name": "example.com"},
+            "tunnels": [{
+                "id": "t1", "remark": "NAS", "domain": "nas.example.com",
+                "target_host": "192.168.1.2", "target_port": 5666, "https": True,
+                "enabled": True, "ipv6_source": "item", "ipv6_item_id": "x1",
+                "ipv6_ext_port": 5666,
+            }],
+            "ipv6_forwards": [{
+                "id": "f1", "remark": "T3Fap", "enabled": True, "created_at": 1,
+                "entry_domain": "nas.example.com", "entry_port": 8521,
+                "target_host": "192.168.1.2", "target_port": 8521,
+            }],
+        }
+
+    def test_find_identical_forward(self):
+        cfg = self._cfg()
+        hit = stun._find_identical_ipv6_forward(
+            cfg, "T3Fap", "NAS.example.com", 8521, "192.168.1.2", 8521, True
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["id"], "f1")
+        # 任一项不同都不算同一提交
+        self.assertIsNone(stun._find_identical_ipv6_forward(
+            cfg, "T3Fap", "nas.example.com", 8522, "192.168.1.2", 8521, True))
+        self.assertIsNone(stun._find_identical_ipv6_forward(
+            cfg, "T3Fap", "nas.example.com", 8521, "192.168.1.2", 8521, False))
+        self.assertIsNone(stun._find_identical_ipv6_forward(
+            cfg, "other", "nas.example.com", 8521, "192.168.1.2", 8521, True))
+
+    def test_add_duplicate_returns_success_without_validation(self):
+        cfg = self._cfg()
+        body = stun.Ipv6ForwardIn(
+            remark="T3Fap", entry_domain="nas.example.com", entry_port=8521,
+            target_host="192.168.1.2", target_port=8521, enabled=True,
+        )
+        saved = []
+        with mock.patch.object(stun, "_load_cfg", return_value=cfg), \
+             mock.patch.object(stun, "_save_cfg", side_effect=lambda c: saved.append(c)), \
+             mock.patch.object(stun, "_validate_ipv6_forward", side_effect=AssertionError("不应重复校验")), \
+             mock.patch.object(stun, "_public_ipv6_forward", return_value={"id": "f1"}):
+            res = stun.stun_add_ipv6_forward(body)
+        self.assertTrue(res["success"])
+        self.assertEqual(saved, [])
+        self.assertEqual(len(cfg["ipv6_forwards"]), 1)
+
+    def test_delete_missing_forward_is_idempotent_success(self):
+        cfg = self._cfg()
+        cfg["ipv6_forwards"] = []
+        with mock.patch.object(stun, "_load_cfg", return_value=cfg), \
+             mock.patch.object(stun, "_save_cfg") as m_save, \
+             mock.patch.object(stun, "_apply_ipv6_forward_changes") as m_apply:
+            res = stun.stun_delete_ipv6_forward("f-missing")
+        self.assertTrue(res["success"])
+        self.assertEqual(res["message"], "已删除")
+        m_save.assert_not_called()
+        m_apply.assert_not_called()
+
+    def test_toggle_same_state_is_idempotent_success(self):
+        cfg = self._cfg()
+        with mock.patch.object(stun, "_load_cfg", return_value=cfg), \
+             mock.patch.object(stun, "_save_cfg") as m_save, \
+             mock.patch.object(stun, "_apply_ipv6_forward_changes") as m_apply, \
+             mock.patch.object(stun, "_public_ipv6_forward", return_value={"id": "f1"}):
+            res = stun.stun_toggle_ipv6_forward(
+                "f1", stun.Ipv6ForwardToggleIn(enabled=True)
+            )
+        self.assertTrue(res["success"])
+        self.assertEqual(res["message"], "已启用")
+        m_save.assert_not_called()
+        m_apply.assert_not_called()
+
+    def test_apply_defers_firewall_reload_to_background_thread(self):
+        cfg = self._cfg()
+        with mock.patch.object(stun, "_load_cfg", return_value=cfg), \
+             mock.patch.object(stun, "_sync_v6_firewall", return_value=True) as m_fw, \
+             mock.patch.object(stun, "_reload_firewall_async") as m_reload, \
+             mock.patch.object(stun, "_sync_https_proxy", return_value=(True, "")):
+            ok, err = stun._apply_ipv6_forward_changes()
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        m_fw.assert_called_once_with(cfg, reload=False)
+        m_reload.assert_called_once_with()
+        with mock.patch.object(stun, "_load_cfg", return_value=cfg), \
+             mock.patch.object(stun, "_sync_v6_firewall", return_value=False), \
+             mock.patch.object(stun, "_reload_firewall_async") as m_reload2, \
+             mock.patch.object(stun, "_sync_https_proxy", return_value=(True, "")):
+            stun._apply_ipv6_forward_changes()
+        m_reload2.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

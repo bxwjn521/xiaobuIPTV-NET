@@ -1133,7 +1133,9 @@ function stunOpenFwdModal(f) {
   stunFwdUpdateHint();
 }
 
+var _stunFwdSaving = false;
 async function saveStunFwd() {
+  if (_stunFwdSaving) return;
   var entryDomain = String(($('stunFwdEntryDomain') && $('stunFwdEntryDomain').value) || '').trim();
   var entryPort = parseInt(($('stunFwdEntryPort') && $('stunFwdEntryPort').value) || '0', 10);
   var targetHost = String(($('stunFwdTargetHost') && $('stunFwdTargetHost').value) || '').trim();
@@ -1152,6 +1154,7 @@ async function saveStunFwd() {
     enabled: cur ? !!cur.enabled : true
   };
   var btn = $('stunFwdSaveBtn');
+  _stunFwdSaving = true;
   if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
   try {
     var url = stunFwdEditId ? ('/api/stun/ipv6-forwards/' + encodeURIComponent(stunFwdEditId)) : '/api/stun/ipv6-forwards';
@@ -1166,26 +1169,43 @@ async function saveStunFwd() {
       showToast((d && d.message) || '保存失败', 'error', 6000);
     }
   } finally {
+    _stunFwdSaving = false;
     if (btn) { btn.disabled = false; btn.textContent = '保存'; }
   }
 }
 
+var _stunFwdToggleBusy = false;
 async function toggleStunFwd(id) {
-  var d = await api('/api/stun/ipv6-forwards/' + encodeURIComponent(id) + '/toggle', 'POST');
-  showToast((d && d.message) || (d && d.success ? '已更新' : '操作失败'), d && d.success ? 'success' : 'error');
-  if (d && d.success) { await refreshStun(false); await stunLoadLogs(false); }
+  if (_stunFwdToggleBusy) return;
+  var f = (stunState.ipv6_forwards || []).find(function (x) { return String(x.id) === String(id); });
+  var body = f ? { enabled: !f.enabled } : undefined;
+  _stunFwdToggleBusy = true;
+  try {
+    var d = await api('/api/stun/ipv6-forwards/' + encodeURIComponent(id) + '/toggle', 'POST', body);
+    showToast((d && d.message) || (d && d.success ? '已更新' : '操作失败'), d && d.success ? 'success' : 'error');
+    if (d && d.success) { await refreshStun(false); await stunLoadLogs(false); }
+  } finally {
+    _stunFwdToggleBusy = false;
+  }
 }
 
+var _stunFwdDelBusy = false;
 async function deleteStunFwd(id) {
-  var ok = await confirmAction('确定要删除该应用端口映射规则吗？', { title: '确认删除', okText: '确认删除' });
-  if (!ok) return;
-  var d = await api('/api/stun/ipv6-forwards/' + encodeURIComponent(id), 'DELETE');
-  showToast((d && d.message) || (d && d.success ? '已删除' : '删除失败'), d && d.success ? 'success' : 'error');
-  if (d && d.success) {
-    stunState.ipv6_forwards = (stunState.ipv6_forwards || []).filter(function (x) { return String(x.id) !== String(id); });
-    renderStunForwards();
-    refreshStun(false);
-    stunLoadLogs(false);
+  if (_stunFwdDelBusy) return;
+  _stunFwdDelBusy = true;
+  try {
+    var ok = await confirmAction('确定要删除该应用端口映射规则吗？', { title: '确认删除', okText: '确认删除' });
+    if (!ok) return;
+    var d = await api('/api/stun/ipv6-forwards/' + encodeURIComponent(id), 'DELETE');
+    showToast((d && d.message) || (d && d.success ? '已删除' : '删除失败'), d && d.success ? 'success' : 'error');
+    if (d && d.success) {
+      stunState.ipv6_forwards = (stunState.ipv6_forwards || []).filter(function (x) { return String(x.id) !== String(id); });
+      renderStunForwards();
+      refreshStun(false);
+      stunLoadLogs(false);
+    }
+  } finally {
+    _stunFwdDelBusy = false;
   }
 }
 

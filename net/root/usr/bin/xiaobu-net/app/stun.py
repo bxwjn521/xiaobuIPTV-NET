@@ -25,6 +25,7 @@ import threading
 import subprocess
 import ipaddress
 from pathlib import Path
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse
@@ -940,6 +941,41 @@ def _migrate_existing_ipv6_ports(cfg):
     return out
 
 
+def _find_identical_ipv6_forward(cfg, remark, entry_domain, entry_port,
+                                 target_host, target_port, enabled):
+    """查找与本次提交内容完全一致的应用端口映射规则。
+
+    用于识别浏览器/网络层自动重试导致的重复提交, 命中后按幂等成功返回,
+    既不重复新增, 也不会误报「端口已被固定转发规则占用」。
+    """
+    ed = _norm_domain(entry_domain)
+    th = str(target_host or "").strip().strip("[]")
+    rm = str(remark or "").strip()
+    try:
+        ep = int(entry_port)
+    except Exception:
+        ep = 0
+    try:
+        tp = int(target_port)
+    except Exception:
+        tp = 0
+    want_enabled = bool(enabled)
+    for x in cfg.get("ipv6_forwards") or []:
+        if not isinstance(x, dict):
+            continue
+        try:
+            xp = int(x.get("entry_port") or 0)
+            xtp = int(x.get("target_port") or 0)
+        except Exception:
+            continue
+        if (_norm_domain(x.get("entry_domain")) == ed and xp == ep
+                and str(x.get("target_host") or "").strip().strip("[]") == th
+                and xtp == tp and str(x.get("remark") or "").strip() == rm
+                and bool(x.get("enabled")) == want_enabled):
+            return x
+    return None
+
+
 def _validate_ipv6_forward(cfg, entry_domain, entry_port, target_host, target_port, fid=None):
     """校验应用端口映射规则, 返回 (ok, message, fields)。"""
     zone = (cfg.get("cloudflare") or {}).get("zone_name") or ""
@@ -1766,6 +1802,7 @@ def _sync_v6_firewall(cfg, reload=True):
             pass
     if changed and reload:
         _reload_firewall(force=False)
+    return changed
 
 
 def _start_tunnel(cfg, tunnel):
@@ -2890,6 +2927,11 @@ class Ipv6ForwardIn(BaseModel):
     enabled: bool = True
 
 
+class Ipv6ForwardToggleIn(BaseModel):
+    """启用/停用应用端口映射: enabled 显式传目标状态(幂等), 不传则兼容旧版按取反处理"""
+    enabled: Optional[bool] = None
+
+
 def _norm_domain(v):
     v = (v or "").strip().lower()
     v = re.sub(r"^https?://", "", v)
@@ -3521,13 +3563,26 @@ def _public_ipv6_forward(f, cfg):
     }
 
 
+def _reload_firewall_async():
+    """后台重载防火墙, 避免写接口同步等待 firewall reload 过久触发客户端超时重试。"""
+    def _worker():
+        try:
+            _reload_firewall(force=False)
+        except Exception as e:
+            log.warning(f"IPv6 固转防火墙后台重载失败: {e}")
+    threading.Thread(target=_worker, daemon=True, name="stun-fwd-fw-reload").start()
+
+
 def _apply_ipv6_forward_changes():
     """固定转发规则变更后同步防火墙与 stun nginx, 返回 (ok, err)"""
     cfg = _load_cfg()
+    fw_changed = False
     try:
-        _sync_v6_firewall(cfg, reload=True)
+        fw_changed = bool(_sync_v6_firewall(cfg, reload=False))
     except Exception as e:
         log.warning(f"IPv6 固转防火墙同步失败: {e}")
+    if fw_changed:
+        _reload_firewall_async()
     try:
         return _sync_https_proxy()
     except Exception as e:
@@ -4013,6 +4068,13 @@ def stun_list_ipv6_forwards():
 @router.post("/ipv6-forwards")
 def stun_add_ipv6_forward(body: Ipv6ForwardIn):
     cfg = _load_cfg()
+    # 重复提交(浏览器/网络层自动重试): 已有完全一致的规则时按幂等成功返回
+    same = _find_identical_ipv6_forward(
+        cfg, body.remark, body.entry_domain, body.entry_port,
+        body.target_host, body.target_port, body.enabled,
+    )
+    if same:
+        return {"success": True, "message": "已添加并生效", "data": _public_ipv6_forward(same, cfg)}
     ok, msg, fields = _validate_ipv6_forward(
         cfg, body.entry_domain, body.entry_port, body.target_host, body.target_port, None
     )
@@ -4043,6 +4105,13 @@ def stun_update_ipv6_forward(fid: str, body: Ipv6ForwardIn):
     fwd = next((f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") == fid), None)
     if not fwd:
         return {"success": False, "message": "规则不存在"}
+    # 重复提交(内容未变化): 直接按幂等成功返回, 不重复应用配置
+    same = _find_identical_ipv6_forward(
+        cfg, body.remark, body.entry_domain, body.entry_port,
+        body.target_host, body.target_port, body.enabled,
+    )
+    if same and same.get("id") == fid:
+        return {"success": True, "message": "已保存并生效", "data": _public_ipv6_forward(fwd, cfg)}
     ok, msg, fields = _validate_ipv6_forward(
         cfg, body.entry_domain, body.entry_port, body.target_host, body.target_port, fid
     )
@@ -4061,12 +4130,22 @@ def stun_update_ipv6_forward(fid: str, body: Ipv6ForwardIn):
 
 
 @router.post("/ipv6-forwards/{fid}/toggle")
-def stun_toggle_ipv6_forward(fid: str):
+def stun_toggle_ipv6_forward(fid: str, body: Optional[Ipv6ForwardToggleIn] = None):
     cfg = _load_cfg()
     fwd = next((f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") == fid), None)
     if not fwd:
         return {"success": False, "message": "规则不存在"}
-    new_enabled = not bool(fwd.get("enabled"))
+    if body is not None and body.enabled is not None:
+        new_enabled = bool(body.enabled)
+    else:
+        new_enabled = not bool(fwd.get("enabled"))
+    if bool(fwd.get("enabled")) == new_enabled:
+        # 重复提交(目标状态已一致): 幂等返回, 不再重复切换/同步
+        return {
+            "success": True,
+            "message": "已启用" if new_enabled else "已停用",
+            "data": _public_ipv6_forward(fwd, cfg),
+        }
     if new_enabled:
         ok, msg, _fields = _validate_ipv6_forward(
             cfg, fwd.get("entry_domain"), fwd.get("entry_port"),
@@ -4087,7 +4166,8 @@ def stun_delete_ipv6_forward(fid: str):
     cfg = _load_cfg()
     fwd = next((f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") == fid), None)
     if not fwd:
-        return {"success": False, "message": "规则不存在"}
+        # 已删除/重复删除请求: 按幂等成功返回, 避免浏览器自动重试后弹出「规则不存在」
+        return {"success": True, "message": "已删除"}
     cfg["ipv6_forwards"] = [f for f in (cfg.get("ipv6_forwards") or []) if f.get("id") != fid]
     _save_cfg(cfg)
     applied, apply_err = _apply_ipv6_forward_changes()
