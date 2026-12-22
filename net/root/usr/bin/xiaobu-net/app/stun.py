@@ -116,6 +116,9 @@ STUN_PUNCH_TIMEOUT = 10
 STUN_HEALTH_FAIL_THRESHOLD = 2
 STUN_HEALTH_RESTART_COOLDOWN = 60
 STUN_HEALTH_RESTART_BACKOFF_MAX = 300
+# 同一轮超过该数量的规则同时报告本地绑定端口未监听时, 先做系统级复核, 避免瞬时误判导致全量重启
+STUN_HEALTH_BATCH_REVIEW_THRESHOLD = 3
+_batch_health_note = ""
 # 启动时序协调: 同一时间只让一条规则处于初始打洞阶段, 且打洞期间不执行 firewall reload
 _fw_reload_lock = threading.Lock()
 _fw_reload_pending = False
@@ -479,6 +482,58 @@ def _health_check_tunnel(tunnel, rt):
         errs.append(f"Cloudflare 同步失败: {sync_error}")
     _rt_update(tid, health_ok=(len(errs) == 0), health_error="；".join(errs), health_checked=now)
     return natmap_bad
+
+
+def _read_listen_ports_v4():
+    """读取 /proc/net/tcp 中所有 IPv4 LISTEN 端口; 读取异常返回 None。"""
+    ports = set()
+    try:
+        with open("/proc/net/tcp", "r", encoding="ascii", errors="ignore") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) < 4 or cols[3] != "0A":
+                    continue
+                local = cols[1]
+                if ":" not in local:
+                    continue
+                try:
+                    ports.add(int(local.rsplit(":", 1)[1], 16))
+                except Exception:
+                    continue
+    except Exception:
+        return None
+    return ports
+
+
+def _recheck_batch_natmap_failed(cfg, failed):
+    """同一轮多条规则同时报告「本地绑定端口未监听」时的系统级复核。
+
+    failed: [(tunnel, rt), ...]
+    返回 (ok_to_restart, still_down, reason):
+      - ok_to_restart=False 表示本轮不应逐个重启(检测异常/网络未就绪/端口已恢复);
+      - ok_to_restart=True 时 still_down 为复核后仍确认失效的规则列表。
+    """
+    iface = _wan_iface(cfg)
+    if not _wan_ipv4(iface):
+        return False, [], "WAN IPv4 未就绪"
+    ports1 = _read_listen_ports_v4()
+    if not ports1:
+        return False, [], "本机监听表读取异常"
+    # 短暂延迟后二次读取, 过滤瞬时抖动
+    time.sleep(0.5)
+    ports2 = _read_listen_ports_v4()
+    if not ports2:
+        return False, [], "本机监听表读取异常"
+    still_down = []
+    for t, rt in failed:
+        p = int(rt.get("bind_port") or t.get("bind_port") or 0)
+        if p and p not in ports2:
+            still_down.append((t, rt))
+    if not still_down:
+        # 所有规则端口在复核时都已在监听, 说明上一次检查是瞬时误判
+        return False, [], "本地端口已恢复"
+    return True, still_down, ""
 
 
 def _restart_unhealthy_tunnel_if_needed(tunnel, rt, natmap_bad, now=None):
@@ -1673,9 +1728,18 @@ def _other_tunnel_punching(tid=None):
     return False
 
 
+def _tunnel_queue_busy():
+    """是否还有规则处于打洞中或排队等待启动(批量重启/恢复尚未结束)。"""
+    with _lock:
+        items = [dict(v) if isinstance(v, dict) else {} for v in _rt.values()]
+    return any(rt.get("status") in ("打孔中", "等待启动") for rt in items)
+
+
 def _fw_reload_blocked():
-    """打洞中或正在启动规则时, 延迟 firewall reload, 避免打断 natmap 初始打洞。"""
+    """打洞中、排队启动或正在启动规则时, 延迟 firewall reload, 避免打断 natmap 初始打洞。"""
     if _start_tunnel_active:
+        return True
+    if _tunnel_queue_busy():
         return True
     return _other_tunnel_punching()
 
@@ -1739,7 +1803,10 @@ def _restart_stuck_tunnel_if_needed(tunnel, rt, now=None):
 def _firewall_open(port):
     try:
         firewall_auto.auto_open_port(int(port), "tcp", prefix=STUN_FW_PREFIX)
-        _reload_firewall(force=True)
+        # 不在这里强制 reload 整表防火墙: 先写 UCI 并标记待应用,
+        # 由监控线程在打洞/排队队列空闲后合并执行一次 reload,
+        # 避免每条规则启动都触发一次整表 firewall reload 及 OpenClash 规则重载。
+        _reload_firewall(force=False)
         return True
     except Exception as e:
         log.warning(f"放行 STUN 绑定端口 {port} 失败: {e}")
@@ -1760,6 +1827,7 @@ def _firewall_close(port):
 
 def _sync_v6_firewall(cfg, reload=True):
     """IPv6 解析端口放行(独立前缀, 与 natmap 绑定端口区分; 使用 IPv6 独立外网端口)"""
+    global _fw_reload_pending
     wanted = set()
     for t in cfg.get("tunnels") or []:
         if t.get("enabled") and t.get("ipv6_source"):
@@ -1800,8 +1868,12 @@ def _sync_v6_firewall(cfg, reload=True):
             changed = True
         except Exception:
             pass
-    if changed and reload:
-        _reload_firewall(force=False)
+    if changed:
+        if reload:
+            _reload_firewall(force=False)
+        else:
+            # 仅写 UCI 并标记待重载, 由监控线程在打洞队列空闲后合并执行
+            _fw_reload_pending = True
     return changed
 
 
@@ -1854,7 +1926,8 @@ def _start_tunnel_unlocked(cfg, tunnel):
         return False
     if tunnel.get("ipv6_source"):
         try:
-            _sync_v6_firewall(_load_cfg())
+            # 只同步 UCI, 不立即 reload 整表防火墙(合并到队列空闲后统一执行)
+            _sync_v6_firewall(_load_cfg(), reload=False)
         except Exception as e:
             log.warning(f"IPv6 防火墙同步失败: {e}")
     try:
@@ -2587,7 +2660,7 @@ def _cleanup_stale_runtime(cfg):
 
 
 def _monitor_tick():
-    global _last_wan_check, _last_reconcile, _last_https_check, _last_health_check
+    global _last_wan_check, _last_reconcile, _last_https_check, _last_health_check, _batch_health_note
     if _importing:
         return
     _ensure_dirs()
@@ -2718,6 +2791,7 @@ def _monitor_tick():
     # 2.5 可用性健康检查(10s): 内网目标/本地监听/HTTPS与IPv6代理监听/Cloudflare同步
     if now - _last_health_check >= 10:
         _last_health_check = now
+        failed = []
         for t in cfg.get("tunnels") or []:
             tid = t.get("id")
             if not tid:
@@ -2727,9 +2801,47 @@ def _monitor_tick():
                     continue
             try:
                 natmap_bad = _health_check_tunnel(t, _rt_get(tid))
-                _restart_unhealthy_tunnel_if_needed(t, _rt_get(tid), natmap_bad, now)
+                if natmap_bad:
+                    failed.append((t, _rt_get(tid)))
+                else:
+                    _restart_unhealthy_tunnel_if_needed(t, _rt_get(tid), False, now)
             except Exception as e:
                 log.warning(f"规则健康检查异常 {tid}: {e}")
+        allow_restart = True
+        still_down = failed
+        # 多条规则同时报「本地绑定端口未监听」时先做系统级复核, 避免瞬时抖动/检测异常触发全量重启
+        if len(failed) >= STUN_HEALTH_BATCH_REVIEW_THRESHOLD:
+            ok_batch, still_down, reason = _recheck_batch_natmap_failed(cfg, failed)
+            if not ok_batch:
+                allow_restart = False
+                if reason == "本机监听表读取异常":
+                    # 检测异常导致的批量误判: 清零累计计数, 避免下一轮直接达到重启阈值
+                    for t, _rt0 in failed:
+                        if _rt_get(t.get("id")).get("health_fail_count"):
+                            _rt_update(t.get("id"), health_fail_count=0)
+                if reason != _batch_health_note:
+                    _log(f"健康检查复核: {len(failed)} 条规则同时端口未监听，暂缓自动重启（{reason}）")
+                    _batch_health_note = reason
+            else:
+                _batch_health_note = ""
+                # 已恢复的规则不参与重启并清零失败计数
+                down_ids = {str(t.get("id")) for t, _r in still_down}
+                for t, _rt0 in failed:
+                    if str(t.get("id")) not in down_ids:
+                        _restart_unhealthy_tunnel_if_needed(t, _rt_get(t.get("id")), False, now)
+        else:
+            _batch_health_note = ""
+        if allow_restart:
+            restarted = 0
+            for t, _rt0 in still_down:
+                # 多条规则同时异常时每轮只重启 1 条, 避免所有规则瞬间同时换端口/全部失效
+                if len(still_down) > 1 and restarted >= 1:
+                    break
+                try:
+                    if _restart_unhealthy_tunnel_if_needed(t, _rt_get(t.get("id")), True, now):
+                        restarted += 1
+                except Exception as e:
+                    log.warning(f"规则自动重启异常 {t.get('id')}: {e}")
         _save_state()
 
     # 3. 重试 Cloudflare 同步(失败重试)

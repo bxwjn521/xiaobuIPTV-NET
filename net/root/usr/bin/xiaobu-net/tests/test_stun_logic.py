@@ -1054,5 +1054,92 @@ class TestIpv6ForwardIdempotency(unittest.TestCase):
         m_reload2.assert_not_called()
 
 
+class TestHealthBatchGuardAndFirewallReload(unittest.TestCase):
+    def setUp(self):
+        self._old_rt = stun._rt
+        self._old_pending = stun._fw_reload_pending
+        self._old_active = stun._start_tunnel_active
+        stun._fw_reload_pending = False
+        stun._start_tunnel_active = False
+
+    def tearDown(self):
+        stun._rt = self._old_rt
+        stun._fw_reload_pending = self._old_pending
+        stun._start_tunnel_active = self._old_active
+
+    def test_read_listen_ports_v4(self):
+        data = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 00000000:04D3 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1\n"
+            "   1: 0100007F:3019 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2\n"
+            "   2: 00000000:1F90 0100007F:3019 01 00000000:00000000 00:00000000 00000000     0        0 3\n"
+        )
+        with mock.patch("builtins.open", mock.mock_open(read_data=data)):
+            ports = stun._read_listen_ports_v4()
+        self.assertEqual(ports, {0x04D3, 0x3019})
+        with mock.patch("builtins.open", side_effect=OSError("boom")):
+            self.assertIsNone(stun._read_listen_ports_v4())
+
+    def test_batch_recheck_guards_and_filters(self):
+        cfg = {"settings": {"wan_iface": "pppoe-PPPOE"}}
+        t1 = {"id": "t1", "bind_port": 8080, "remark": "A"}
+        t2 = {"id": "t2", "bind_port": 9090, "remark": "B"}
+        failed = [(t1, {"bind_port": 8080}), (t2, {"bind_port": 9090})]
+
+        with mock.patch.object(stun, "_wan_iface", return_value="pppoe-PPPOE"), \
+             mock.patch.object(stun, "_wan_ipv4", return_value=""):
+            self.assertEqual(stun._recheck_batch_natmap_failed(cfg, failed),
+                             (False, [], "WAN IPv4 未就绪"))
+
+        with mock.patch.object(stun, "_wan_iface", return_value="pppoe-PPPOE"), \
+             mock.patch.object(stun, "_wan_ipv4", return_value="10.0.0.2"), \
+             mock.patch.object(stun, "_read_listen_ports_v4", return_value=None):
+            self.assertEqual(stun._recheck_batch_natmap_failed(cfg, failed),
+                             (False, [], "本机监听表读取异常"))
+
+        # 复核时端口都在监听 -> 判定为瞬时误判, 不重启
+        with mock.patch.object(stun, "_wan_iface", return_value="pppoe-PPPOE"), \
+             mock.patch.object(stun, "_wan_ipv4", return_value="10.0.0.2"), \
+             mock.patch.object(stun, "_read_listen_ports_v4", side_effect=[{8080, 9090}, {8080, 9090}]), \
+             mock.patch.object(stun.time, "sleep", return_value=None):
+            self.assertEqual(stun._recheck_batch_natmap_failed(cfg, failed),
+                             (False, [], "本地端口已恢复"))
+
+        # 复核后只有 t2 仍未监听 -> 仅处理 t2
+        with mock.patch.object(stun, "_wan_iface", return_value="pppoe-PPPOE"), \
+             mock.patch.object(stun, "_wan_ipv4", return_value="10.0.0.2"), \
+             mock.patch.object(stun, "_read_listen_ports_v4", side_effect=[{8080}, {8080}]), \
+             mock.patch.object(stun.time, "sleep", return_value=None):
+            ok, still, reason = stun._recheck_batch_natmap_failed(cfg, failed)
+        self.assertTrue(ok)
+        self.assertEqual([t["id"] for t, _r in still], ["t2"])
+        self.assertEqual(reason, "")
+
+    def test_firewall_open_defers_reload(self):
+        with mock.patch.object(stun.firewall_auto, "auto_open_port", return_value=True) as m_open, \
+             mock.patch.object(stun, "_reload_firewall", return_value=False) as m_reload:
+            self.assertTrue(stun._firewall_open(54321))
+        m_open.assert_called_once_with(54321, "tcp", prefix=stun.STUN_FW_PREFIX)
+        m_reload.assert_called_once_with(force=False)
+
+    def test_sync_v6_firewall_no_reload_sets_pending(self):
+        cfg = {"tunnels": [{"id": "t1", "enabled": True, "ipv6_source": "item", "ipv6_ext_port": 6000}]}
+        with mock.patch.object(stun.firewall_auto, "_list_rules", return_value=[]), \
+             mock.patch.object(stun.firewall_auto, "auto_open_port", return_value=True), \
+             mock.patch.object(stun, "_reload_firewall") as m_reload:
+            changed = stun._sync_v6_firewall(cfg, reload=False)
+        self.assertTrue(changed)
+        self.assertTrue(stun._fw_reload_pending)
+        m_reload.assert_not_called()
+
+    def test_waiting_start_counts_as_queue_busy(self):
+        stun._rt = {"t1": {"status": "等待启动"}}
+        self.assertTrue(stun._tunnel_queue_busy())
+        self.assertTrue(stun._fw_reload_blocked())
+        stun._rt = {"t1": {"status": "运行中"}}
+        self.assertFalse(stun._tunnel_queue_busy())
+        self.assertFalse(stun._fw_reload_blocked())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
