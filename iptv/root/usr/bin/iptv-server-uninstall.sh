@@ -26,17 +26,25 @@ for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
 done
 
 # ==================================================================
-# 2. 处理接管依赖(udpxy)归属：本项目装的移除；系统原有的恢复；未知只 enable
+# 2. 处理接管依赖(udpxy / igmpproxy)归属：本项目装的移除；系统原有的恢复；未知只 enable
 # ==================================================================
 DEP_MARK_FILE=/etc/iptv-server/managed-deps.json
-_dep_origin=$(sed -n 's/.*"udpxy"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p' "$DEP_MARK_FILE" 2>/dev/null | head -1)
-echo "[2] udpxy 归属: ${_dep_origin:-unknown}" >>"$LOG"
-if [ "$_dep_origin" = "project_installed" ]; then
-    opkg remove --force-depends udpxy >>"$LOG" 2>&1
-elif [ -f /etc/init.d/udpxy ]; then
-    /etc/init.d/udpxy enable >>"$LOG" 2>&1
-    [ "$_dep_origin" = "pre_installed" ] && /etc/init.d/udpxy start >>"$LOG" 2>&1
-fi
+for _dep in udpxy igmpproxy; do
+    _dep_origin=$(sed -n "s/.*\"$_dep\"[[:space:]]*:[[:space:]]*\"\([a-z_]*\)\".*/\1/p" "$DEP_MARK_FILE" 2>/dev/null | head -1)
+    echo "[2] $_dep 归属: ${_dep_origin:-unknown}" >>"$LOG"
+    if [ "$_dep_origin" = "project_installed" ]; then
+        opkg remove --force-depends "$_dep" >>"$LOG" 2>&1
+        if [ "$_dep" = "igmpproxy" ]; then
+            rm -f /etc/config/igmpproxy /etc/igmpproxy.conf /var/etc/igmpproxy.conf
+        fi
+    elif [ -f /etc/init.d/$_dep ]; then
+        if [ "$_dep" = "igmpproxy" ] && [ -f /etc/iptv-server/igmpproxy.config.orig ]; then
+            cp -f /etc/iptv-server/igmpproxy.config.orig /etc/config/igmpproxy
+        fi
+        /etc/init.d/$_dep enable >>"$LOG" 2>&1
+        [ "$_dep_origin" = "pre_installed" ] && /etc/init.d/$_dep start >>"$LOG" 2>&1
+    fi
+done
 
 # ==================================================================
 # 3. 删除程序本体 / LuCI / cgi / 服务 / UCI 配置

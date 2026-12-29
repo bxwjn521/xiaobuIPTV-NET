@@ -60,7 +60,7 @@ class Logger:
     _last_ok_ts = None
 
     # 分类固定顺序（下载->EPG->清理->定时任务->UDPXY->其他->失败->全部）
-    CATEGORY_ORDER = ["下载", "EPG", "清理", "定时任务", "UDPXY", "其他", "失败", "全部"]
+    CATEGORY_ORDER = ["下载", "EPG", "清理", "定时任务", "UDPXY", "IGMP", "其他", "失败", "全部"]
 
     # 中英文别名 -> 标准分类
     _CATEGORY_ALIAS = {
@@ -70,6 +70,7 @@ class Logger:
         "clean": "清理", "清理": "清理", "cleanup": "清理",
         "schedule": "定时任务", "定时任务": "定时任务", "task": "定时任务", "定时": "定时任务", "调度": "定时任务",
         "udpxy": "UDPXY", "UDPXY": "UDPXY", "udp代理": "UDPXY",
+        "igmp": "IGMP", "IGMP": "IGMP", "igmpproxy": "IGMP", "igmp代理": "IGMP",
         "other": "其他", "其他": "其他", "misc": "其他",
         "fail": "失败", "失败": "失败", "error": "失败", "错误": "失败",
         "all": "全部", "全部": "全部",

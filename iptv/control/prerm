@@ -19,7 +19,7 @@ if [ -f /run/iptv-server-nginx.pid ]; then
 	rm -f /run/iptv-server-nginx.pid
 fi
 
-# 3. 停掉本项目的 udpxy 进程(释放端口); igmpproxy 本次不装, 不处理
+# 3. 停掉本项目的 udpxy / igmpproxy 进程(释放端口)
 # 注意: BusyBox 无 pkill, 用遍历 /proc 按命令行特征精确杀
 _kill_udpxy() {
     for _udpxy_pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
@@ -29,6 +29,13 @@ _kill_udpxy() {
     done
 }
 _kill_udpxy
+# igmpproxy 走系统 init 脚本先正常停止(触发 fw4 移除 ubus 规则), 再兜底清理
+[ -f /etc/init.d/igmpproxy ] && /etc/init.d/igmpproxy stop >/dev/null 2>&1
+for _igmp_pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    if tr "\0" " " < /proc/$_igmp_pid/cmdline 2>/dev/null | grep -q "/usr/sbin/igmpproxy"; then
+        kill "$_igmp_pid" 2>/dev/null
+    fi
+done
 
 # 4. 读取依赖来源标记(本 ipk 安装时记录)
 DEP_MARK_FILE=/etc/iptv-server/managed-deps.json

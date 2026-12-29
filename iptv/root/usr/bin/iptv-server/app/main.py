@@ -79,6 +79,7 @@ _AUTH_PROTECTED_GET_PREFIXES = (
     "/api/download",
     "/api/policyroute",
     "/api/udpxy",
+    "/api/igmpproxy",
     "/api/proxy/",
     "/api/port-maps",
 )
@@ -144,8 +145,13 @@ app.include_router(ku9_router)
 from .udpxy import router as udpxy_router
 from .udpxy import apply_udpxy_service as _apply_udpxy_service
 from .udpxy import get_config as _udpxy_get_config
+from .igmpproxy import router as igmpproxy_router
+from .igmpproxy import apply_igmpproxy_service as _apply_igmpproxy_service
+from .igmpproxy import get_config as _igmpproxy_get_config
+from .igmpproxy import IGMPProxyConfig as _IGMPProxyConfig
 from .policy_route import router as policy_route_router
 app.include_router(udpxy_router)
+app.include_router(igmpproxy_router)
 app.include_router(policy_route_router)
 from .updater import router as update_router
 app.include_router(update_router)
@@ -1963,6 +1969,8 @@ async def startup():
             logger.log("udpxy 启动拉起异常: %s(将由进程守护自动重试)" % e, category="UDPXY")
         except Exception:
             pass
+    # IGMP 代理进程存活守护（配置启用时进程消失/开机未拉起则自动拉起；后台执行不阻塞启动）
+    _spawn(_igmpproxy_proc_watchdog())
     # 项目1 启动时自动应用已保存的端口映射规则（重新生成 stream nginx 配置 + reload），
     # 否则重启后 port_maps.conf 保持旧/空占位, 已存规则不生效（同项目2 端口转发同类 bug）
     try:
@@ -2252,6 +2260,79 @@ async def _udpxy_proc_watchdog():
             except Exception:
                 pass
         await _asyncio.sleep(_UDPXY_PROC_CHECK_INTERVAL)
+
+
+# ===================== IGMP 代理进程存活守护（纯进程，不读日志） =====================
+_IGMP_PROXY_CHECK_INTERVAL = 15
+_IGMP_PROXY_START_COOLDOWN = 60
+_IGMP_PROXY_MAX_CONSEC_FAIL = 3
+_IGMP_PROXY_START_TIMEOUT = 95
+
+
+async def _igmpproxy_proc_watchdog():
+    """IGMP 代理进程存活守护：配置启用时进程消失才拉起，不打扰存活中的连接。"""
+    import asyncio as _asyncio
+    consec_fail = 0
+    last_start_t = 0.0
+    while True:
+        try:
+            cfg = _igmpproxy_get_config()
+            if not cfg.get("enabled"):
+                consec_fail = 0
+                await _asyncio.sleep(_IGMP_PROXY_CHECK_INTERVAL)
+                continue
+            from .igmpproxy import _igmpproxy_pids, get_interface_ip
+            if _igmpproxy_pids():
+                consec_fail = 0
+                await _asyncio.sleep(_IGMP_PROXY_CHECK_INTERVAL)
+                continue
+            now = time.time()
+            if now - last_start_t < _IGMP_PROXY_START_COOLDOWN:
+                await _asyncio.sleep(_IGMP_PROXY_CHECK_INTERVAL)
+                continue
+            try:
+                sifc = (cfg.get("source_ifc") or "").strip()
+                bifc = (cfg.get("bind_ifc") or "").strip()
+                if sifc and not get_interface_ip(sifc):
+                    logger.log("IGMP 代理进程守护: 上游接口 %s 尚无IPv4地址(等待DHCP)，本轮暂不拉起" % sifc,
+                               category="IGMP")
+                    await _asyncio.sleep(_IGMP_PROXY_CHECK_INTERVAL)
+                    continue
+                if bifc and not get_interface_ip(bifc):
+                    logger.log("IGMP 代理进程守护: 局域网接口 %s 尚无IPv4地址，本轮暂不拉起" % bifc,
+                               category="IGMP")
+                    await _asyncio.sleep(_IGMP_PROXY_CHECK_INTERVAL)
+                    continue
+            except Exception:
+                pass
+            try:
+                inst = _IGMPProxyConfig.model_validate(cfg)
+                ok, msg = await _asyncio.wait_for(
+                    asyncio.to_thread(_apply_igmpproxy_service, inst),
+                    timeout=_IGMP_PROXY_START_TIMEOUT,
+                )
+                last_start_t = time.time()
+                if ok:
+                    consec_fail = 0
+                    logger.log("IGMP 代理进程守护: 检测到进程消失，已自动拉起 → %s" % msg,
+                               category="IGMP")
+                else:
+                    consec_fail += 1
+                    logger.log("IGMP 代理进程守护: 拉起失败(%d/%d) → %s" % (
+                        consec_fail, _IGMP_PROXY_MAX_CONSEC_FAIL, msg), category="IGMP")
+                    if consec_fail >= _IGMP_PROXY_MAX_CONSEC_FAIL:
+                        consec_fail = 0
+                        await _asyncio.sleep(_IGMP_PROXY_START_COOLDOWN)
+            except _asyncio.TimeoutError:
+                last_start_t = time.time()
+                logger.log("IGMP 代理进程守护: 单次拉起超时(>%ds)，已跳过本轮，稍后重试" % _IGMP_PROXY_START_TIMEOUT,
+                           category="IGMP")
+        except Exception as e:
+            try:
+                logger.log("IGMP 代理进程守护异常: %s" % e, category="IGMP")
+            except Exception:
+                pass
+        await _asyncio.sleep(_IGMP_PROXY_CHECK_INTERVAL)
 
 
 async def _udpxy_auto_restart_watchdog():

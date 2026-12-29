@@ -66,18 +66,17 @@ install_sys_pkg() {
 }
 
 # 需要安装的系统包清单(注意: nginx 在源里叫 nginx-full)
-# 注意: 按用户要求本次不装 igmpproxy(IGMP 先不装), 组播由 udpxy 独立负责
-SYS_PKGS="python3 python3-pip ca-certificates nginx-full udpxy"
+# udpxy=组播转单播；igmpproxy=IGMP 代理(裸组播)，均作为离线依赖打进 IPK 一键安装
+SYS_PKGS="python3 python3-pip ca-certificates nginx-full udpxy igmpproxy"
 
 # 记录接管类依赖安装前的存在状态(用于卸载时区分: 本项目装的 vs 系统原有)
-# 仅对 udpxy 这类需要项目接管的服务做来源标记(igmpproxy 本次不装)
 DEP_MARK_DIR=/etc/iptv-server
 mkdir -p "$DEP_MARK_DIR"
 DEP_MARK_FILE="$DEP_MARK_DIR/managed-deps.json"
 {
   _first=1
   echo "{"
-  for _p in udpxy; do
+  for _p in udpxy igmpproxy; do
     if opkg list-installed 2>/dev/null | grep -qE "^$_p[ -]"; then
       _v="pre_installed"
     else
@@ -90,6 +89,12 @@ DEP_MARK_FILE="$DEP_MARK_DIR/managed-deps.json"
   echo "}"
 } > "$DEP_MARK_FILE"
 echo "  [OK] 依赖来源标记: $(tr '\n' ' ' < "$DEP_MARK_FILE")"
+
+# 若 igmpproxy 是系统原有依赖，先备份其原始配置，卸载项目时恢复
+if grep -q '"igmpproxy"[[:space:]]*:[[:space:]]*"pre_installed"' "$DEP_MARK_FILE" 2>/dev/null \
+   && [ -f /etc/config/igmpproxy ] && [ ! -f "$DEP_MARK_DIR/igmpproxy.config.orig" ]; then
+    cp -f /etc/config/igmpproxy "$DEP_MARK_DIR/igmpproxy.config.orig"
+fi
 
 # 一次性安装所有离线 opkg 包
 # 关键: 只安装系统尚未安装的包。
@@ -417,12 +422,14 @@ IPTVUCIEOF
 fi
 
 # ==================================================================
-# 8. 接管系统 udpxy (igmpproxy 本次不装, 组播由 udpxy 独立负责, 不处理)
+# 8. 接管系统 udpxy / igmpproxy（停用系统自启，由本项目页面开关控制）
 # ==================================================================
-echo "[iptv-server] 接管系统 udpxy..."
+echo "[iptv-server] 接管系统 udpxy / igmpproxy..."
 /etc/init.d/udpxy stop >/dev/null 2>&1
 /etc/init.d/udpxy disable >/dev/null 2>&1
-echo "  [OK] 系统 udpxy 已禁用, 由本项目管理"
+[ -f /etc/init.d/igmpproxy ] && /etc/init.d/igmpproxy stop >/dev/null 2>&1
+[ -f /etc/init.d/igmpproxy ] && /etc/init.d/igmpproxy disable >/dev/null 2>&1
+echo "  [OK] 系统 udpxy / igmpproxy 已禁用, 由本项目管理"
 
 # ==================================================================
 # 8.5 修复 LuCI 共享目录权限 + 清理旧版坏菜单文件

@@ -2548,6 +2548,7 @@ async function init(){
    if(savedTab==='portforward'){try{loadPortMaps()}catch(e){}}
    if(savedTab==='proxy'){}
    if(savedTab==='udpxy'){setTimeout(loadUdpxyLiveStatus,200)}
+   if(savedTab==='igmpproxy'){setTimeout(loadIgmpproxyConfig,200)}
   }
  }
  // 监控Cron状态
@@ -2794,7 +2795,195 @@ document.addEventListener('click', function(e) {
     // 确保实时状态容器刷新并启动每秒自动刷新
     setTimeout(loadUdpxyLiveStatus, 200);
   }
+  if (e.target.matches('.tab[data-tab="igmpproxy"]')) {
+    setTimeout(loadIgmpproxyConfig, 100);
+  }
 });
+
+// ==================== IGMP 代理 ====================
+let igmpproxyConfig = {};
+let igmpproxyLiveTimer = null;
+
+function updateIgmpproxySwitch() {
+  const btn = document.getElementById('igmpproxy-enabled');
+  if (!btn) return;
+  if (igmpproxyConfig.enabled) {
+    btn.classList.add('on');
+    btn.classList.remove('off');
+    btn.textContent = '已启用';
+  } else {
+    btn.classList.remove('on');
+    btn.classList.add('off');
+    btn.textContent = '已禁用';
+  }
+}
+
+function toggleIgmpproxyEnabled() {
+  igmpproxyConfig.enabled = !igmpproxyConfig.enabled;
+  updateIgmpproxySwitch();
+  saveIgmpproxyConfig();
+}
+
+function igmpproxyConfigChanged() {
+  const src = document.getElementById('igmpproxy-source-ifc');
+  const bind = document.getElementById('igmpproxy-bind-ifc');
+  const alt = document.getElementById('igmpproxy-altnet');
+  if (src) igmpproxyConfig.source_ifc = src.value;
+  if (bind) igmpproxyConfig.bind_ifc = bind.value;
+  igmpproxyConfig.altnet = (alt && alt.value.trim()) ? alt.value.trim() : '0.0.0.0/0';
+}
+
+function _fillIgmpproxyIfaceSelect(sel, list, current) {
+  if (!sel) return;
+  sel.innerHTML = '';
+  (list || []).forEach(function(item) {
+    const opt = document.createElement('option');
+    if (typeof item === 'string') {
+      opt.value = item;
+      opt.textContent = item;
+    } else {
+      opt.value = item.device;
+      opt.textContent = item.label || item.device;
+    }
+    if (opt.value === current) opt.selected = true;
+    sel.appendChild(opt);
+  });
+}
+
+async function loadIgmpproxyConfig() {
+  try {
+    const res = await fetch('/api/igmpproxy/config');
+    const data = await res.json();
+    if (data.success) {
+      igmpproxyConfig = data.data || {};
+      _fillIgmpproxyIfaceSelect(document.getElementById('igmpproxy-source-ifc'), data.interfaces, igmpproxyConfig.source_ifc);
+      _fillIgmpproxyIfaceSelect(document.getElementById('igmpproxy-bind-ifc'), data.interfaces, igmpproxyConfig.bind_ifc);
+      const altEl = document.getElementById('igmpproxy-altnet');
+      if (altEl) altEl.value = igmpproxyConfig.altnet || '0.0.0.0/0';
+      updateIgmpproxySwitch();
+      const statusRes = await fetch('/api/igmpproxy/status');
+      const statusData = await statusRes.json();
+      if (statusData.success) {
+        let html = '<strong>服务状态：</strong> ';
+        html += statusData.running ? '<span style="color:#52c41a">正在运行</span>' : '<span style="color:#ff4d4f">未运行</span>';
+        if (statusData.running) html += ' PID: ' + escapeHtml(statusData.pid);
+        if (!statusData.installed) html += ' <span style="color:#ff4d4f">（igmpproxy 依赖未安装）</span>';
+        document.getElementById('igmpproxyStatus').innerHTML = html;
+      }
+      await loadIgmpproxyLiveStatus();
+    } else {
+      showToast('加载失败', 'error');
+    }
+  } catch(e) {
+    showToast('加载失败: ' + e.message, 'error');
+  }
+}
+
+async function loadIgmpproxyLiveStatus() {
+  const box = document.getElementById('igmpproxyLiveStatusBody');
+  if (!box) return;
+  if (igmpproxyLiveTimer) { clearInterval(igmpproxyLiveTimer); igmpproxyLiveTimer = null; }
+  await doFetchIgmpproxyLiveStatus();
+  igmpproxyLiveTimer = setInterval(async function() {
+    await doFetchIgmpproxyLiveStatus();
+  }, 2000);
+}
+
+function _fmtIgmpBytes(n) {
+  n = Number(n) || 0;
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+async function doFetchIgmpproxyLiveStatus() {
+  const box = document.getElementById('igmpproxyLiveStatusBody');
+  if (!box) return;
+  const panel = document.getElementById('panel-igmpproxy');
+  if (!(panel && panel.classList.contains('active'))) return;
+  try {
+    const res = await fetch('/api/igmpproxy/status');
+    const d = await res.json();
+    if (!d.success) {
+      box.innerHTML = '<strong>实时状态：</strong> <span style="color:#ff4d4f">获取失败</span>';
+      return;
+    }
+    let html = '<div style="font-size:13px">';
+    html += '<table style="width:100%;border-collapse:collapse;margin:0 0 10px 0;font-size:12px">';
+    html += '<tr><th style="padding:5px 8px;text-align:left">服务进程 ID</th><th style="padding:5px 8px;text-align:left">上游接口</th><th style="padding:5px 8px;text-align:left">下游接口</th><th style="padding:5px 8px;text-align:left">组播源网段</th></tr>';
+    if (d.running) {
+      html += '<tr><td style="padding:5px 8px">' + escapeHtml(d.pid || '-') + '</td><td style="padding:5px 8px">' + escapeHtml(d.source_ifc || '-') + (d.upstream_net ? ' (' + escapeHtml(d.upstream_net) + ')' : '') + '</td><td style="padding:5px 8px">' + escapeHtml(d.bind_ifc || '-') + (d.downstream_net ? ' (' + escapeHtml(d.downstream_net) + ')' : '') + '</td><td style="padding:5px 8px">' + escapeHtml(d.altnet || '-') + '</td></tr>';
+    } else {
+      html += '<tr><td colspan="4" style="padding:8px;color:#888;text-align:center">（服务未运行）</td></tr>';
+    }
+    html += '</table>';
+    html += '<strong>当前组播转发表：</strong>';
+    html += '<table style="width:100%;border-collapse:collapse;margin:8px 0;font-size:12px">';
+    html += '<tr><th style="padding:5px 8px;text-align:left">组播组</th><th style="padding:5px 8px;text-align:left">源地址</th><th style="padding:5px 8px;text-align:left">包数</th><th style="padding:5px 8px;text-align:left">流量</th></tr>';
+    if (d.mfc && d.mfc.length) {
+      for (let i = 0; i < d.mfc.length; i++) {
+        const m = d.mfc[i];
+        html += '<tr><td style="padding:5px 8px;font-family:monospace">' + escapeHtml(m.group) + '</td><td style="padding:5px 8px;font-family:monospace">' + escapeHtml(m.origin) + '</td><td style="padding:5px 8px">' + escapeHtml(m.pkts) + '</td><td style="padding:5px 8px">' + _fmtIgmpBytes(m.bytes) + '</td></tr>';
+      }
+    } else {
+      html += '<tr><td colspan="4" style="padding:8px;color:#888;text-align:center">（当前无组播转发项）</td></tr>';
+    }
+    html += '</table></div>';
+    box.innerHTML = html;
+  } catch(e) {
+    if (document.getElementById('panel-igmpproxy') && document.getElementById('panel-igmpproxy').classList.contains('active')) {
+      box.innerHTML = '<strong>实时状态：</strong> <span style="color:#ff4d4f">加载失败: ' + escapeHtml(e.message) + '</span>';
+    }
+  }
+}
+
+async function restartIgmpproxy() {
+  if (!igmpproxyConfig) return;
+  const btn = document.querySelector('#igmpproxyLiveStatus button:first-of-type');
+  try {
+    if (btn) { btn.textContent = '⏳ 重启中...'; btn.disabled = true; }
+    igmpproxyConfigChanged();
+    const res = await fetch('/api/igmpproxy/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(igmpproxyConfig)
+    });
+    const data = await res.json();
+    if (data.success) {
+      if (data.restarted === false && data.reason) showToast(data.reason, 'error');
+      else showToast(data.message || '已重启', 'success');
+    } else {
+      showToast('重启失败: ' + (data.detail || '未知错误'), 'error');
+    }
+  } catch(e) {
+    showToast('重启失败: ' + e.message, 'error');
+  } finally {
+    if (btn) { btn.textContent = '重启'; btn.disabled = false; }
+    loadIgmpproxyConfig();
+  }
+}
+
+async function saveIgmpproxyConfig() {
+  try {
+    igmpproxyConfigChanged();
+    const res = await fetch('/api/igmpproxy/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(igmpproxyConfig)
+    });
+    const data = await res.json();
+    if (data.success) {
+      if (data.restarted === false && data.reason) showToast(data.reason, 'error');
+      else showToast(data.message || '已保存', 'success');
+      loadIgmpproxyConfig();
+    } else {
+      showToast('保存失败: ' + (data.detail || ''), 'error');
+    }
+  } catch(e) {
+    showToast('保存失败: ' + e.message, 'error');
+  }
+}
 
 // ==================== 端口分流（策略路由） ====================
 let policyConfig = {};
@@ -2950,6 +3139,8 @@ document.addEventListener('DOMContentLoaded', function() {
     }
     // 预加载udpxy，进去直接显示
     tryLoadModule('udpxy', loadUdpxyConfig, 10);
+    // 预加载IGMP 代理
+    tryLoadModule('igmpproxy', loadIgmpproxyConfig, 10);
     // 预加载端口分流（策略路由）
     tryLoadModule('policyroute', loadPolicyConfig, 10);
     // 加载代理转发端口

@@ -4,7 +4,7 @@
 
 | 目录 | 项目 | 功能 |
 |---|---|---|
-| `iptv/` | 小布 IPTV 管理系统（项目1） | EPG 管理、M3U、频道台标、IPTV 软件、UDPXY、端口转发、代理转发、IP 分流 |
+| `iptv/` | 小布 IPTV 管理系统（项目1） | EPG 管理、M3U、频道台标、IPTV 软件、UDPXY、IGMP 代理、端口转发、代理转发、IP 分流 |
 | `net/` | 小布的网络设置（项目2） | DHCP、多 IPv6 地址、DDNS、端口转发、IPV4 公网穿透、WireGuard、反向代理、SSL 证书、共享目录、备份导入 |
 
 支持架构：`x86_64`、`aarch64`

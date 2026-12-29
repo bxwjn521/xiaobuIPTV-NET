@@ -17,28 +17,43 @@ if [ -f /run/iptv-server-nginx.pid ]; then
 	[ -n "$pid" ] && kill "$pid" 2>/dev/null
 	rm -f /run/iptv-server-nginx.pid
 fi
-# 停掉本项目的 udpxy 进程(释放端口); igmpproxy 本次不装, 不处理
+# 停掉本项目的 udpxy / igmpproxy 进程(释放端口)
 # 注意: BusyBox 无 pkill, 用遍历 /proc 按命令行特征精确杀
 for _udpxy_pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
     if tr "\0" " " < /proc/$_udpxy_pid/cmdline 2>/dev/null | grep -q "udpxy"; then
         kill "$_udpxy_pid" 2>/dev/null
     fi
 done
+[ -f /etc/init.d/igmpproxy ] && /etc/init.d/igmpproxy stop >/dev/null 2>&1
+for _igmp_pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    if tr "\0" " " < /proc/$_igmp_pid/cmdline 2>/dev/null | grep -q "/usr/sbin/igmpproxy"; then
+        kill "$_igmp_pid" 2>/dev/null
+    fi
+done
 
 # ==================================================================
-# 2. 处理 udpxy 归属：本 ipk 安装的移除；系统原有的恢复；未知只 enable
-#    标记由 prerm 保留，postrm 读取后再删，避免误恢复本项目安装的 udpxy
+# 2. 处理 udpxy / igmpproxy 归属：本 ipk 安装的移除；系统原有的恢复；未知只 enable
+#    标记由 prerm 保留，postrm 读取后再删，避免误恢复本项目安装的依赖
 # ==================================================================
 DEP_MARK_FILE=/etc/iptv-server/managed-deps.json
-_dep_origin=$(sed -n 's/.*"udpxy"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p' "$DEP_MARK_FILE" 2>/dev/null | head -1)
-echo "[iptv-server] 处理 udpxy 归属: ${_dep_origin:-unknown}"
-if [ "$_dep_origin" = "project_installed" ]; then
-    opkg remove --force-depends udpxy >/dev/null 2>&1
-elif [ -f /etc/init.d/udpxy ]; then
-    /etc/init.d/udpxy enable >/dev/null 2>&1
-    [ "$_dep_origin" = "pre_installed" ] && /etc/init.d/udpxy start >/dev/null 2>&1
-fi
-rm -f "$DEP_MARK_FILE" 2>/dev/null
+for _dep in udpxy igmpproxy; do
+    _dep_origin=$(sed -n "s/.*\"$_dep\"[[:space:]]*:[[:space:]]*\"\([a-z_]*\)\".*/\1/p" "$DEP_MARK_FILE" 2>/dev/null | head -1)
+    echo "[iptv-server] 处理 $_dep 归属: ${_dep_origin:-unknown}"
+    if [ "$_dep_origin" = "project_installed" ]; then
+        opkg remove --force-depends "$_dep" >/dev/null 2>&1
+        if [ "$_dep" = "igmpproxy" ]; then
+            rm -f /etc/config/igmpproxy /etc/igmpproxy.conf /var/etc/igmpproxy.conf
+        fi
+    elif [ -f /etc/init.d/$_dep ]; then
+        if [ "$_dep" = "igmpproxy" ] && [ -f /etc/iptv-server/igmpproxy.config.orig ]; then
+            cp -f /etc/iptv-server/igmpproxy.config.orig /etc/config/igmpproxy
+            rm -f /etc/iptv-server/igmpproxy.config.orig
+        fi
+        /etc/init.d/$_dep enable >/dev/null 2>&1
+        [ "$_dep_origin" = "pre_installed" ] && /etc/init.d/$_dep start >/dev/null 2>&1
+    fi
+done
+rm -f "$DEP_MARK_FILE" /etc/iptv-server/igmpproxy.config.orig 2>/dev/null
 
 # ==================================================================
 # 3. 删除程序本体

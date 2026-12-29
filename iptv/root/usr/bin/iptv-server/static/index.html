@@ -249,6 +249,7 @@ th.resize-active{background:#e6f7ff}
 <div class="tab" data-tab="icons">🖼️ 频道台标</div>
 <div class="tab" data-tab="ku9apps">📲 IPTV软件</div>
 <div class="tab" data-tab="udpxy">📺 UDPXY</div>
+<div class="tab" data-tab="igmpproxy">IGMP 代理</div>
 <div class="tab" data-tab="portforward">🔌 端口转发</div>
 <div class="tab" data-tab="proxy">🌐 代理转发</div>
 <div class="tab" data-tab="policyroute">🛣️ IP分流</div>
@@ -312,6 +313,7 @@ th.resize-active{background:#e6f7ff}
  <button class="btn btn-sm" data-dashlogcat="清理" onclick="switchLogCategory('清理')">清理</button>
  <button class="btn btn-sm" data-dashlogcat="定时任务" onclick="switchLogCategory('定时任务')">定时任务</button>
  <button class="btn btn-sm" data-dashlogcat="UDPXY" onclick="switchLogCategory('UDPXY')">UDPXY</button>
+ <button class="btn btn-sm" data-dashlogcat="IGMP" onclick="switchLogCategory('IGMP')">IGMP</button>
  <button class="btn btn-sm" data-dashlogcat="其他" onclick="switchLogCategory('其他')">其他</button>
  <button class="btn btn-sm" data-dashlogcat="失败" onclick="switchLogCategory('失败')" style="color:var(--danger);border-color:#ffccc7">失败</button>
  <button class="btn btn-sm btn-primary" data-dashlogcat="全部" onclick="switchLogCategory('全部')">全部</button>
@@ -618,6 +620,53 @@ th.resize-active{background:#e6f7ff}
 </div>
 </div>
 
+<!-- ============ IGMP 代理 ============ -->
+<div class="panel" id="panel-igmpproxy">
+<h3 style="margin-bottom:8px">IGMP 代理</h3>
+<p style="font-size:12px;color:var(--text-secondary);margin-bottom:16px">IGMP 代理，让局域网设备直接播放裸组播（udp://@239.x.x.x:端口 或 rtp://239.x.x.x:端口）。建议有线连接；Wi-Fi 下裸组播容易卡顿，无线设备请继续使用 UDPXY 转单播。</p>
+<div id="igmpproxyStatus" style="margin-bottom:16px;padding:12px;background:#f0f5ff;border-radius:8px;border:1px solid #d6e4ff;min-height:48px;box-sizing:border-box"></div>
+<div style="display:flex;gap:16px;align-items:flex-start">
+<div class="config-block udpxy-cfg" style="position:relative;flex:1;min-width:0">
+<div class="block-header">基本配置</div>
+<div style="position:absolute;top:6px;right:10px;display:flex;gap:8px;width:200px">
+<button class="btn btn-sm" style="flex:1;min-width:0;background:#e8e8e8" onclick="saveIgmpproxyConfig()">保存并重启</button>
+<button class="btn btn-sm" style="flex:1;min-width:0;background:#e8e8e8" onclick="loadIgmpproxyConfig()">刷新</button>
+</div>
+<table>
+<tr>
+<td>启用服务</td>
+<td><div class="switch-btn off" id="igmpproxy-enabled" onclick="toggleIgmpproxyEnabled()">已禁用</div></td>
+</tr>
+<tr>
+<td>IPTV接口</td>
+<td><select class="config-select" id="igmpproxy-source-ifc" onchange="igmpproxyConfigChanged()"></select></td>
+</tr>
+<tr>
+<td>局域网接口</td>
+<td><select class="config-select" id="igmpproxy-bind-ifc" onchange="igmpproxyConfigChanged()"></select></td>
+</tr>
+<tr>
+<td>组播源网段</td>
+<td>
+<input type="text" class="config-input" id="igmpproxy-altnet" value="0.0.0.0/0" placeholder="0.0.0.0/0" onchange="igmpproxyConfigChanged()">
+<div style="font-size:11px;color:var(--text-secondary);margin-top:4px;line-height:1.5">默认 0.0.0.0/0；组播源不在 IPTV 接口网段时需包含，如 10.0.0.0/8</div>
+</td>
+</tr>
+</table>
+</div>
+<div id="igmpproxyLiveStatus" style="flex:1;min-width:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
+<div style="padding:8px 16px;background:#fafafa;font-size:14px;font-weight:600;border-bottom:1px solid var(--border);color:var(--text);position:relative">
+<span>IGMP 代理 实时状态</span>
+<div style="position:absolute;top:50%;transform:translateY(-50%);right:10px;display:flex;gap:8px">
+<button class="btn btn-sm" style="background:#e8e8e8" onclick="restartIgmpproxy()">重启</button>
+<button class="btn btn-sm" style="background:#e8e8e8" onclick="loadIgmpproxyLiveStatus()">刷新</button>
+</div>
+</div>
+<div id="igmpproxyLiveStatusBody" style="padding:12px"></div>
+</div>
+</div>
+</div>
+
 <!-- ============ 端口转发 ============ -->
 <div class="panel" id="panel-portforward">
 <h3 style="margin-bottom:8px">🔌 端口转发</h3>
@@ -718,7 +767,7 @@ th.resize-active{background:#e6f7ff}
 </div>
 <script src="/static/js/ku9apps.js?v=20261219a"></script>
 <script src="/static/js/webplayer.js?v=20260814a"></script>
-<script src="/static/js/app.js?v=20261219e"></script>
+<script src="/static/js/app.js?v=20261230a"></script>
 <script src="/static/js/update.js?v=20261220c"></script>
 
 </body>
