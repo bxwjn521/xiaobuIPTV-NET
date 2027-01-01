@@ -2,6 +2,7 @@
 对齐 OpenWrt 系统 DHCP 静态租约(/etc/config/dhcp 的 host 记录)。
 增删改查 MAC↔IP 绑定,写回 dhcp 配置。
 """
+import ipaddress
 import json
 import re
 from pathlib import Path
@@ -248,6 +249,49 @@ def _sys_hostname_for_mac(mac: str):
     return ""
 
 
+def _collect_ipv6_by_mac(lan_dev: str):
+    """从 IPv6 邻居表收集每台设备(MAC)的全局单播 IPv6 地址(如 SLAAC 随机地址)。
+    忽略 fe80 链路本地、fc00::/7 ULA 及 FAILED/INCOMPLETE 条目;
+    同一 MAC 有多个全局地址时优先取 REACHABLE/DELAY/PROBE, 其次 STALE。
+    """
+    ok, out = False, ""
+    if lan_dev:
+        ok, out = system.run(["ip", "-6", "neigh", "show", "dev", lan_dev], timeout=5)
+    if not ok or not out.strip():
+        # 设备名不对(如 br-lan/eth0 差异)时兜底查全量邻居表
+        ok, out = system.run(["ip", "-6", "neigh", "show"], timeout=5)
+    if not ok:
+        return {}
+    rank = {"REACHABLE": 0, "DELAY": 1, "PROBE": 2, "PERMANENT": 3, "NOARP": 4, "STALE": 5}
+    cand = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or "lladdr" not in parts:
+            continue
+        if "FAILED" in parts or "INCOMPLETE" in parts:
+            continue
+        try:
+            ip6 = parts[0]
+            mac = parts[parts.index("lladdr") + 1].lower()
+        except Exception:
+            continue
+        if not re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", mac):
+            continue
+        try:
+            addr = ipaddress.ip_address(ip6)
+        except Exception:
+            continue
+        if addr.version != 6 or not addr.is_global:
+            continue
+        state = next((rank[p] for p in parts if p in rank), rank["STALE"])
+        cand.setdefault(mac, []).append((state, ip6))
+    result = {}
+    for mac, items in cand.items():
+        items.sort(key=lambda x: (x[0], x[1]))
+        result[mac] = items[0][1]
+    return result
+
+
 # ==================================================================
 # 所有在线设备(拥有 IPv4 的 MAC) 全量列表
 # 判定依据: 是否从 DHCP 获取 IP(存在 /tmp/dhcp.leases 租约)
@@ -362,6 +406,17 @@ async def list_devices():
         if cursect.get("mac"):
             bind_map.setdefault(cursect["mac"], {"name": cursect.get("name", ""), "ip": cursect.get("ip", "")})
 
+    # 3.5) IPv6 邻居表: mac(lower) -> 当前全局单播 IPv6(随机 SLAAC 地址)
+    lan_dev = ""
+    ok, devout = system.run(["uci", "get", "network.lan.device"], timeout=5)
+    if ok:
+        lan_dev = devout.strip().strip("'\"")
+    if not lan_dev:
+        ok, devout = system.run(["uci", "get", "network.lan.ifname"], timeout=5)
+        if ok:
+            lan_dev = devout.strip().strip("'\"")
+    ipv6_map = _collect_ipv6_by_mac(lan_dev or "br-lan")
+
     # 4) 聚合 -> 每台在线 MAC 一台
     devices = []
     for mac, arp_ip in arp_map.items():
@@ -400,6 +455,7 @@ async def list_devices():
         devices.append({
             "mac": mac.upper(),
             "ip": ip,
+            "ip6": ipv6_map.get(mac, ""),
             "name": name or "",
             "type": dev_type,       # static(实际IP=绑定IP,静态分配) / dhcp(租约无一致绑定) / bind(有绑定但IP对不上,手动) / manual(纯手动)
             "bind_ip": bind_ip,

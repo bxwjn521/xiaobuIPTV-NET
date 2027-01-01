@@ -371,7 +371,9 @@ async function refreshDevices(fromBtn){
       var addCell;
       if(v.bind_ip){ addCell='<span style="color:#ccc">—</span>'; }
       else { addCell='<button class="btn btn-sm" style="padding:0 6px;line-height:22px;min-width:26px" title="添加到DHCP静态分配" onclick="deviceBindModal(\''+esc(v.mac)+'\',\''+esc(v.name||'')+'\')">+</button>'; }
-      h+='<tr><td class="ta-c">'+addCell+'</td><td class="ta-c">'+name+'</td><td>'+esc(String(v.mac).toUpperCase())+'</td><td class="ta-c">'+esc(v.ip)+'</td><td class="ta-c">'+tp+'</td><td class="ta-c">'+ipSrc+'</td></tr>';
+      var ipCell='<div class="dev-ip-v4">'+esc(v.ip)+'</div>'+
+        '<div class="dev-ip-v6'+(v.ip6?'':' dev-ip-empty')+'">'+esc(v.ip6||'—')+'</div>';
+      h+='<tr><td class="ta-c">'+addCell+'</td><td class="ta-c">'+name+'</td><td class="ta-c">'+esc(String(v.mac).toUpperCase())+'</td><td class="ta-c dev-ip-cell" title="'+(v.ip6?('IPv4: '+esc(v.ip)+'&#10;IPv6: '+esc(v.ip6)):('IPv4: '+esc(v.ip)))+'">'+ipCell+'</td><td class="ta-c">'+tp+'</td><td class="ta-c">'+ipSrc+'</td></tr>';
     });
     $('devicesBody').innerHTML=h||'<tr><td colspan="6" class="empty">未发现在线设备</td></tr>';
     if(fromBtn) toastRefreshOK('在线设备');
